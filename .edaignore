@@ -4,8 +4,10 @@
 /build/
 /config/
 /coverage/
+/docs/
 /node_modules/
 /src/
+/tools/
 /.editorconfig
 /.gitattributes
 /.gitignore
