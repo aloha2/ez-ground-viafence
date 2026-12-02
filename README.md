@@ -1,3 +1,13 @@
+# ez-ground-viafence
+
+**EZ包地线**是面向嘉立创 EDA 专业版的包地扩展。当前工程包含扩展骨架和实板验证探针。
+
+- [功能需求与执行计划](docs/superpowers/plans/2026-12-03-ez-ground-via-fence.md)
+- [任务 0 实测记录](docs/superpowers/plans/2026-12-03-ez-task-0-validation.md)
+
+<details>
+<summary>上游 SDK 说明</summary>
+
 [简体中文](#) | [English](./README.en.md) | [繁體中文](./README.zh-Hant.md) | [日本語](./README.ja.md) | [Русский](./README.ru.md)
 
 # easyeda-api-sdk
@@ -57,3 +67,5 @@
 <a href="https://choosealicense.com/licenses/apache-2.0/" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/license/easyeda/easyeda-api-sdk" alt="GitHub License" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>
 
 本开发工具组使用 [Apache License 2.0](https://choosealicense.com/licenses/apache-2.0/) 开源许可协议，你仅可以将 **嘉立创EDA**、**EasyEDA** 商标信息用于依托于本工具组开发的扩展包的 **功能描述部分** 和 **开源发布的标题部分**。
+
+</details>
