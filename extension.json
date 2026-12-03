@@ -22,7 +22,8 @@
 		"Via Fence"
 	],
 	"images": {
-		"logo": "./images/logo.png"
+		"logo": "./images/logo.png",
+		"banner": "./images/banner.jpg"
 	},
 	"homepage": "https://github.com/aloha2/ez-ground-viafence",
 	"bugs": "https://github.com/aloha2/ez-ground-viafence/issues",
