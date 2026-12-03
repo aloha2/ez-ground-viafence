@@ -31,7 +31,7 @@ function fixture(ready) {
 				addEventListener: (event, fn) => events.set(event, fn),
 				toggleAttribute: noOp,
 				removeAttribute: noOp,
-				replaceChildren: noOp,
+				replaceChildren: (...children) => { element.children = children; },
 				append: noOp,
 				getContext: () => new Proxy({}, { get: () => noOp }),
 			};
@@ -39,7 +39,7 @@ function fixture(ready) {
 		}
 		return elements.get(selector);
 	}
-	const reply = (request, value) => topics.get('ez-ground-vias.v5.reply')({ id: request.id, value });
+	const reply = (request, value) => topics.get('ez-ground-vias.v5_5.reply')({ id: request.id, value });
 	runInNewContext(code, {
 		document: {
 			querySelector: element,
@@ -78,7 +78,8 @@ function fixture(ready) {
 		requests,
 		reply,
 		element,
-		update: event => topics.get('ez-ground-vias.v5.event')(event),
+		update: event => topics.get('ez-ground-vias.v5_5.event')(event),
+		fail: (request, error) => topics.get('ez-ground-vias.v5_5.reply')({ id: request.id, error }),
 		input(key, value) {
 			element(`#${key}`).value = String(value);
 			element(`#${key}`).valueAsNumber = value;
@@ -98,7 +99,7 @@ function fixture(ready) {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function previewResult(request, token) {
-	return { token, path, settings: request.settings, plan: { placements: [{ x: 0, y: 0 }], skipped: [], removals: [], overhangCount: 0, largestGap: 2 } };
+	return { token, path, guidePath: path, net: 'GND', layer: 1, source: 'guide', viasUnchanged: false, settings: request.settings, plan: { placements: [{ x: 0, y: 0 }], skipped: [], removals: [], overhangCount: 0, largestGap: 2 } };
 }
 
 test('empty selection exposes picking and displays project sizing in mil', async () => {
@@ -159,12 +160,14 @@ test('deleting the guide while a preview is pending clears it and lets a new gui
 	assert.equal(page.requests.at(-1).action, 'pick');
 	page.reply(page.requests.at(-1));
 	await settle();
-	page.update({ action: 'guide', state: { ...state, net: 'AGND' } });
+	page.update({ action: 'selection', selectionId: 7 });
+	page.reply(page.requests.at(-1), { ...state, net: 'AGND' });
+	await settle();
 	page.tickPreview();
 	const latest = page.requests.at(-1);
 	assert.notEqual(latest, obsolete);
 	assert.equal(latest.action, 'preview');
-	page.reply(latest, previewResult(latest, 2));
+	page.reply(latest, { ...previewResult(latest, 2), net: 'AGND' });
 	await settle();
 	page.reply(obsolete, previewResult(obsolete, 1));
 	await settle();
@@ -187,13 +190,12 @@ test('previews editable line width and the old-via removal count before applying
 	preview.widthChanged = true;
 	page.reply(request, preview);
 	await settle();
-	assert.equal(page.element('#apply').textContent, '重新布孔');
-	assert.equal(page.element('#remove-count').textContent, '移除旧孔 1');
+	assert.equal(page.element('#remove-count').textContent, '将移除 1');
 	page.element('#apply').events.get('click')();
 	assert.equal(page.requests.at(-1).action, 'apply');
 });
 
-test('shows a nonblocking overhang warning and displays rounded rule diameters without changing the rule', async () => {
+test('keeps rounded rule diameters and does not interrupt a narrow trace with a warning', async () => {
 	const preciseRule = { ...rule, hole: 0.305, diameter: 0.61 };
 	const page = fixture({ path, rule: preciseRule, net: 'GND', layer: 1 });
 	await settle();
@@ -207,9 +209,82 @@ test('shows a nonblocking overhang warning and displays rounded rule diameters w
 	preview.plan.overhangCount = 1;
 	page.reply(request, preview);
 	await settle();
-	assert.equal(page.element('#width-warning').hidden, false);
-	assert.match(page.element('#width-warning').textContent, /1 颗/);
+	assert.equal(page.element('#status').textContent, '');
 	assert.equal(page.element('#apply').disabled, false);
+});
+
+test('uses the latest path snapshot and recovers an expired preview without another click', async () => {
+	const page = fixture({ path, rule, net: 'GND', layer: 1 });
+	await settle();
+	page.tickPreview();
+	const first = page.requests.at(-1);
+	const guidePath = { ...path, length: 3, vertices: [{ x: 0, y: 0 }, { x: 3, y: 0 }], segments: [{ start: { x: 0, y: 0 }, end: { x: 3, y: 0 }, width: 0.508 }] };
+	page.reply(first, { ...previewResult(first, 1), path: guidePath, guidePath, source: 'new-guide' });
+	await settle();
+	assert.equal(page.element('#width').value, '20.0');
+	assert.equal(page.element('#length').textContent, '路径 118.1 mil');
+	page.element('#apply').events.get('click')();
+	page.reply(page.requests.at(-1), { status: 'refresh' });
+	await settle();
+	page.tickPreview();
+	const refreshed = page.requests.at(-1);
+	assert.equal(refreshed.action, 'preview');
+	assert.equal(page.element('#apply').disabled, true);
+	page.fail(refreshed, '编辑器响应超时。');
+	await settle();
+	assert.equal(page.element('#retry-preview').hidden, false);
+	page.element('#retry-preview').events.get('click')();
+	page.tickPreview();
+	assert.notEqual(page.requests.at(-1), refreshed);
+	assert.equal(page.requests.at(-1).action, 'preview');
+});
+
+test('canvas selection waits for confirmation with a pending width change', async () => {
+	const page = fixture({ path, rule, net: 'GND', layer: 1 });
+	await settle();
+	page.input('width', 35);
+	page.update({ action: 'selection', selectionId: 4 });
+	assert.equal(page.requests.at(-1).action, 'ready');
+	assert.equal(page.element('#apply').disabled, true);
+	assert.equal(page.element('#remove-guide').disabled, true);
+	assert.equal(page.element('#use-selection').hidden, false);
+	page.element('#use-selection').events.get('click')();
+	const offered = page.requests.at(-1);
+	assert.equal(offered.action, 'useSelection');
+	assert.equal(offered.selectionId, 4);
+	page.reply(offered, { path, rule, net: 'AGND', layer: 1 });
+	await settle();
+	page.tickPreview();
+	assert.equal(page.requests.at(-1).settings.width, undefined);
+	assert.match(page.element('#selection').textContent, /^AGND/);
+});
+
+test('matching an already equal diameter allows immediate automatic selection', async () => {
+	const precisePath = { ...path, segments: path.segments.map(segment => ({ ...segment, width: 0.61 })) };
+	const page = fixture({ path: precisePath, rule: { ...rule, diameter: 0.61 }, net: 'GND', layer: 1 });
+	await settle();
+	page.element('#match-width').events.get('click')();
+	page.update({ action: 'selection', selectionId: 8 });
+	assert.equal(page.requests.at(-1).action, 'useSelection');
+	assert.equal(page.requests.at(-1).selectionId, 8);
+});
+
+test('reverting to the displayed board width adopts a waiting canvas selection', async () => {
+	const precisePath = { ...path, segments: path.segments.map(segment => ({ ...segment, width: 0.61 })) };
+	const page = fixture({ path: precisePath, rule, net: 'GND', layer: 1 });
+	await settle();
+	assert.equal(page.element('#width').value, '24.0');
+	page.input('width', 35);
+	page.update({ action: 'selection', selectionId: 9 });
+	assert.equal(page.element('#use-selection').hidden, false);
+	page.input('width', 24);
+	const offered = page.requests.at(-1);
+	assert.equal(offered.action, 'useSelection');
+	assert.equal(offered.selectionId, 9);
+	page.reply(offered, { path, rule, net: 'AGND', layer: 1 });
+	await settle();
+	page.tickPreview();
+	assert.equal(page.requests.at(-1).settings.width, undefined);
 });
 
 test('copper removal is a separate action after holes have been placed', async () => {
@@ -222,7 +297,7 @@ test('copper removal is a separate action after holes have been placed', async (
 	page.element('#apply').events.get('click')();
 	const apply = page.requests.at(-1);
 	assert.equal(apply.action, 'apply');
-	page.reply(apply, { status: 'applied', count: 1, removed: 0, widthChanged: false });
+	page.reply(apply, { status: 'applied', count: 1, removed: 0, widthChanged: false, layerChanged: false, layer: 1, path });
 	await settle();
 	assert.match(page.element('#selection').textContent, /^GND/);
 	assert.equal(page.requests.at(-1), apply);
@@ -237,4 +312,91 @@ test('copper removal is a separate action after holes have been placed', async (
 	assert.equal(page.element('#selection').textContent, '未选地线');
 	assert.equal(remove.disabled, true);
 	assert.equal(page.element('#pick').disabled, false);
+});
+
+test('one click removes vias and refreshes the current guide for reapplying', async () => {
+	const page = fixture({ path, rule, net: 'GND', layer: 1, source: 'guide' });
+	await settle();
+	page.tickPreview();
+	const previous = page.requests.at(-1);
+	page.reply(previous, previewResult(previous, 1));
+	await settle();
+	const remove = page.element('#remove-vias');
+	assert.equal(remove.disabled, false);
+	remove.events.get('click')();
+	const deletion = page.requests.at(-1);
+	assert.equal(deletion.action, 'removeVias');
+	assert.equal(deletion.source, 'guide');
+	assert.equal(remove.disabled, true);
+	page.reply(deletion, 1);
+	await settle();
+	assert.match(page.element('#status').textContent, /已移除 1 颗过孔/);
+	assert.match(page.element('#selection').textContent, /^GND/);
+	page.tickPreview();
+	const refreshed = page.requests.at(-1);
+	assert.equal(refreshed.action, 'preview');
+	assert.equal(page.element('#apply').disabled, true);
+	page.update({ action: 'selectionCleared' });
+	page.reply(refreshed, previewResult(refreshed, 2));
+	await settle();
+	assert.equal(page.element('#apply').disabled, false);
+	assert.match(page.element('#status').textContent, /已移除 1 颗过孔.*Ctrl\+Z/);
+	remove.events.get('click')();
+	page.reply(page.requests.at(-1), 0);
+	await settle();
+	assert.equal(page.element('#status').textContent, '沿线没有可移除的过孔。');
+	page.element('#apply').events.get('click')();
+	assert.equal(page.requests.at(-1).action, 'apply');
+	assert.equal(page.requests.at(-1).token, 2);
+});
+
+test('matching the width copies the exact diameter and copper layer changes wait for Apply', async () => {
+	const preciseRule = { ...rule, diameter: 0.6096 + 0.0004 };
+	const layers = [{ id: 1, name: '顶层' }, { id: 2, name: '底层' }];
+	const page = fixture({ path, net: 'GND', layer: 1, layers, rule: preciseRule });
+	await settle();
+	assert.equal(page.element('#trace-layer').value, '1');
+	assert.equal(page.element('#match-width').disabled, false);
+	page.element('#match-width').events.get('click')();
+	assert.equal(page.element('#width').value, page.element('#diameter').value);
+	page.element('#trace-layer').value = '2';
+	page.element('#trace-layer').events.get('change')();
+	page.tickPreview();
+	const request = page.requests.at(-1);
+	assert.equal(request.action, 'preview');
+	assert.equal(request.settings.width, preciseRule.diameter);
+	assert.equal(request.settings.layer, 2);
+	const result = { ...previewResult(request, 42), layer: 1, layerChanged: true };
+	page.reply(request, result);
+	await settle();
+	assert.match(page.element('#selection').textContent, /顶层/);
+	page.element('#apply').events.get('click')();
+	page.reply(page.requests.at(-1), { status: 'applied', count: 1, removed: 0, widthChanged: true, layerChanged: true, layer: 2, path });
+	await settle();
+	assert.match(page.element('#selection').textContent, /底层/);
+	assert.equal(page.element('#trace-layer').value, '2');
+});
+
+test('previews again on the current guide and shows one count per skipped reason', async () => {
+	const page = fixture({ path, net: 'GND', layer: 1, rule });
+	await settle();
+	page.tickPreview();
+	const first = page.requests.at(-1);
+	const result = previewResult(first, 1);
+	result.plan.skipped = [
+		{ x: 0, y: 0, along: 0, reason: '候选孔间距太小' },
+		{ x: 1, y: 0, along: 1, reason: '候选孔间距太小' },
+		{ x: 2, y: 0, along: 2, reason: '已有过孔' },
+	];
+	page.reply(first, result);
+	await settle();
+	assert.deepEqual(Array.from(page.element('#issues').children, child => child.textContent), ['候选孔间距太小 · 2 处', '已有过孔 · 1 处']);
+	page.element('#apply').events.get('click')();
+	page.reply(page.requests.at(-1), { status: 'applied', count: 1, removed: 0, widthChanged: false, layerChanged: false, layer: 1, path });
+	await settle();
+	page.input('pitch', 150);
+	page.tickPreview();
+	assert.equal(page.requests.at(-1).action, 'preview');
+	assert.equal(page.requests.at(-1).settings.pitch, 3.81);
+	assert.match(page.element('#selection').textContent, /GND/);
 });

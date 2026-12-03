@@ -116,7 +116,7 @@ export function orderPath(segments: Array<Segment>): Path {
 	const active = points.map((_, index) => index).filter(index => links[index].size);
 	const ends = active.filter(index => links[index].size === 1);
 	if (ends.length !== 0 && ends.length !== 2) {
-		throw new Error('所选铜线有断开，请选择一条连续路径。');
+		throw new Error('选区中的线段不相连，请补选中间线段。');
 	}
 
 	const closed = !ends.length;
@@ -143,7 +143,7 @@ export function orderPath(segments: Array<Segment>): Path {
 		current = next;
 	}
 	if (ordered.length !== edges.size) {
-		throw new Error('所选铜线有断开，请选择一条连续路径。');
+		throw new Error('选区包含多条独立路径，请只选择一条。');
 	}
 	return { vertices, segments: ordered, offsets, length, closed };
 }
@@ -161,6 +161,37 @@ function interpolate(start: Point, end: Point, fraction: number): Point {
 
 export function distanceToSegment(point: Point, start: Point, end: Point): number {
 	return distance(point, interpolate(start, end, segmentRatio(point, start, end)));
+}
+
+export function coversSegment(segment: Segment, pieces: Array<Segment>): boolean {
+	const { start, end } = segment;
+	const length = distance(start, end);
+	if (length <= coordinateTolerance) {
+		return true;
+	}
+	const dx = (end.x - start.x) / length;
+	const dy = (end.y - start.y) / length;
+	const across = (point: Point) => (point.y - start.y) * dx - (point.x - start.x) * dy;
+	const along = (point: Point) => (point.x - start.x) * dx + (point.y - start.y) * dy;
+	const intervals = pieces
+		.filter(piece => Math.abs(across(piece.start)) <= coordinateTolerance && Math.abs(across(piece.end)) <= coordinateTolerance)
+		.map((piece) => {
+			const a = along(piece.start);
+			const b = along(piece.end);
+			return { start: Math.min(a, b), end: Math.max(a, b) };
+		})
+		.sort((a, b) => a.start - b.start);
+	let covered = 0;
+	for (const interval of intervals) {
+		if (interval.start > covered + coordinateTolerance) {
+			return false;
+		}
+		covered = Math.max(covered, interval.end);
+		if (covered >= length - coordinateTolerance) {
+			return true;
+		}
+	}
+	return false;
 }
 
 export function projectOntoPath(path: Path, point: Point): { point: Point; distance: number; along: number } {

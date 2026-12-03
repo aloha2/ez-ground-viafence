@@ -26,7 +26,7 @@ test('recognizes the seam of a loop and ignores repeated zero-length vertices', 
 
 test('rejects a branch and a disconnected selection', () => {
 	assert.throws(() => orderPath([line(0, 0, 1, 0), line(1, 0, 2, 0), line(1, 0, 1, 1)]), /分叉/);
-	assert.throws(() => orderPath([line(0, 0, 1, 0), line(3, 0, 4, 0)]), /断开/);
+	assert.throws(() => orderPath([line(0, 0, 1, 0), line(3, 0, 4, 0)]), /不相连/);
 });
 
 test('picks a connected guide from one segment, ending at the first fork', () => {

@@ -16,8 +16,13 @@ function fixture() {
 			calls.push('begin');
 			return 'groupId';
 		},
-		changeWidth: async (_id: string, ids: Array<string>, width: number) => {
-			calls.push(`width ${ids.join(',')} ${width}`);
+		changeTrace: async (_id: string, ids: Array<string>, { width, layer }: { width?: number; layer?: number }) => {
+			if (width !== undefined) {
+				calls.push(`width ${ids.join(',')} ${width}`);
+			}
+			if (layer !== undefined) {
+				calls.push(`layer ${ids.join(',')} ${layer}`);
+			}
 		},
 		remove: async (_id: string, ids: Array<string>) => {
 			calls.push(`remove ${ids.join(',')}`);
@@ -71,7 +76,7 @@ test('a successfully applied token is single use', async () => {
 	const session = createViaSession(host);
 	const preview = await session.preview(settings);
 	assert.equal((await session.apply(preview.token)).status, 'applied');
-	await assert.rejects(session.apply(preview.token), /预览/);
+	assert.deepEqual(await session.apply(preview.token), { status: 'refresh' });
 	assert.deepEqual(calls, ['begin', 'via', 'via', 'commit']);
 });
 
@@ -89,7 +94,7 @@ test('a late preview of the deleted guide cannot displace the replacement previe
 	const latest = await session.preview(settings);
 	finishOldRead?.();
 	const oldPreview = await obsolete;
-	await assert.rejects(session.apply(oldPreview.token), /预览/);
+	assert.deepEqual(await session.apply(oldPreview.token), { status: 'refresh' });
 	assert.equal((await session.apply(latest.token)).status, 'applied');
 	assert.deepEqual(calls, ['begin', 'via', 'via', 'commit']);
 });
@@ -106,7 +111,7 @@ test('applies selected width and removes old vias before adding the new set in o
 	assert.equal(preview.path.segments[0].width, 1);
 	assert.deepEqual(preview.plan.removals.map(via => via.id), ['old']);
 	assert.deepEqual(calls, []);
-	assert.deepEqual(await session.apply(preview.token), { status: 'applied', count: 2, removed: 1, widthChanged: true });
+	assert.deepEqual(await session.apply(preview.token), { status: 'applied', count: 2, removed: 1, widthChanged: true, layerChanged: false, layer: 1, path: preview.path });
 	assert.deepEqual(calls, ['begin', 'width line 1', 'remove old', 'via', 'via', 'commit']);
 });
 
@@ -153,6 +158,40 @@ test('a width-only apply keeps old vias when the preview has no placeable new on
 	});
 	const session = createViaSession(host);
 	const preview = await session.preview({ ...settings, diameter: 1, width: 0.9 });
-	assert.deepEqual(await session.apply(preview.token), { status: 'applied', count: 0, removed: 0, widthChanged: true });
+	assert.deepEqual(await session.apply(preview.token), { status: 'applied', count: 0, removed: 0, widthChanged: true, layerChanged: false, layer: 1, path: preview.path });
 	assert.deepEqual(calls, ['begin', 'width line 0.9', 'commit']);
+});
+
+test('a layer change can commit by itself when no replacement vias fit', async () => {
+	const { host, calls } = fixture();
+	const read = host.read;
+	host.read = async () => ({
+		...await read(),
+		constraints: {
+			vias: [],
+			obstacles: [{ start: { x: 0, y: 0.4 }, end: { x: 1, y: 0.4 }, radius: 0.2, reason: '异网导线' }],
+		},
+	});
+	const session = createViaSession(host);
+	const preview = await session.preview({ ...settings, layer: 2 });
+	assert.equal(preview.layer, 1);
+	assert.equal(preview.layerChanged, true);
+	assert.equal(preview.plan.placements.length, 0);
+	assert.deepEqual(calls, []);
+	assert.deepEqual(await session.apply(preview.token), { status: 'applied', count: 0, removed: 0, widthChanged: false, layerChanged: true, layer: 2, path: preview.path });
+	assert.deepEqual(calls, ['begin', 'layer line 2', 'commit']);
+});
+
+test('identical via positions and sizes leave the PCB untouched', async () => {
+	const { host, calls } = fixture();
+	const read = host.read;
+	host.read = async () => ({
+		...await read(),
+		constraints: { vias: [0, 1].map(x => ({ id: `via-${x}`, x, y: 0, diameter: 0.6, hole: 0.3, sameNet: true, replaceable: true })), obstacles: [] },
+	});
+	const session = createViaSession(host);
+	const preview = await session.preview(settings);
+	assert.equal(preview.viasUnchanged, true);
+	assert.equal((await session.apply(preview.token)).status, 'stale');
+	assert.deepEqual(calls, []);
 });

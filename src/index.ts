@@ -22,22 +22,25 @@ import type { ViaSettings } from './via-layout.ts';
 import type { ViaRule } from './via-rules.ts';
 import extensionConfig from '../extension.json' with { type: 'json' };
 import { createViaSession } from './commands.ts';
-import { assertPcb, currentPcbPage, InvalidGroundGuideError, locateOnPcb, pcbViaHost, pickGroundGuide, readCopperLayerNames, readGroundGuide, readPinnedGuide, readViaRule, removeGroundGuide, requireCommandGroups } from './pcb.ts';
+import { assertPcb, currentPcbPage, InvalidGroundGuideError, locateOnPcb, pcbViaHost, readCanvasGuide, readCopperLayers, readPinnedGuide, readViaRule, recoverGroundGuide, removeAlongVias, removeGroundGuide, requireCommandGroups } from './pcb.ts';
 
 const windowId = 'ez-ground-vias';
-const requestTopic = 'ez-ground-vias.v5.request';
-const replyTopic = 'ez-ground-vias.v5.reply';
-const eventTopic = 'ez-ground-vias.v5.event';
-const pickerId = 'ez-ground-vias-v5-pick';
-const deleteListenerId = 'ez-ground-vias-v5-delete';
+const requestTopic = 'ez-ground-vias.v5_5.request';
+const replyTopic = 'ez-ground-vias.v5_5.reply';
+const eventTopic = 'ez-ground-vias.v5_5.event';
+const pickerId = 'ez-ground-vias-v5-3-pick';
+const deleteListenerId = 'ez-ground-vias-v5-3-delete';
 let opening = false;
 let panel: { boardId: string; resume: () => Promise<void>; dispose: () => void; busy: () => boolean } | undefined;
 
 type PanelRequest = { id: number; action: 'ready' }
 	| { id: number; action: 'pick' }
+	| { id: number; action: 'cancelPick' }
+	| { id: number; action: 'useSelection'; selectionId: number }
 	| { id: number; action: 'preview'; settings: ViaSettings }
 	| { id: number; action: 'apply'; token: number }
-	| { id: number; action: 'removeGuide' }
+	| { id: number; action: 'removeGuide'; source: string }
+	| { id: number; action: 'removeVias'; source: string }
 	| { id: number; action: 'locate'; point: Point };
 
 function errorMessage(error: unknown): string {
@@ -87,10 +90,12 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	let guide: GroundGuide | undefined;
 	let guideMessage = '';
 	let picking = false;
-	let pickSequence = 0;
+	let selectionId = 0;
+	let offered: Awaited<ReturnType<typeof readCanvasGuide>>;
+	let watchingSelection = false;
+	let ready = false;
 	let updatingGuide = false;
-	let removingGuide = false;
-	let startingMode = false;
+	let removing = false;
 	let watchingDeletes = false;
 	let disposed = false;
 	const bus = eda.sys_MessageBus;
@@ -100,65 +105,46 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		}
 		return guide;
 	}));
-
-	const initialGuide = readGroundGuide(boardId).then((selected) => {
-		guide = selected;
-	}).catch(async (error) => {
-		const selected = await eda.pcb_SelectControl.getAllSelectedPrimitives().catch(() => []);
-		if (selected?.length) {
-			guideMessage = errorMessage(error);
-		}
-	});
-
-	function toast(message: string, type = ESYS_ToastMessageType.INFO) {
-		eda.sys_Message.showToastMessage(message, type, 7, undefined, undefined, undefined, 'ez-vias-canvas-picking');
-	}
+	const isBusy = () => updatingGuide || removing || session.isApplying();
 
 	function forgetGuide(previous: GroundGuide | undefined, message = new InvalidGroundGuideError().message) {
 		if (disposed || !previous || guide !== previous) {
 			return;
 		}
 		guide = undefined;
+		picking = false;
+		clearOffer();
 		guideMessage = message;
 		session.invalidate();
-		if (picking) {
-			stopPicking();
-			void eda.sys_IFrame.showIFrame(windowId).catch(() => {});
-		}
 		bus.publish(eventTopic, { action: 'guideRemoved', message: guideMessage });
 	}
 
-	async function revalidateGuide() {
-		const previous = guide;
+	async function revalidateGuide(previous = guide) {
 		if (previous) {
 			try {
-				await readPinnedGuide(boardId, previous);
+				const current = await readPinnedGuide(boardId, previous);
+				if (!updatingGuide && !removing && guide === previous && current.source !== previous.source) {
+					guide = current;
+				}
 			}
 			catch (error) {
-				if (error instanceof InvalidGroundGuideError) {
+				if (!updatingGuide && !removing && error instanceof InvalidGroundGuideError) {
 					forgetGuide(previous);
 				}
 			}
 		}
 	}
 
-	function stopPicking() {
-		if (picking) {
-			eda.pcb_Event.removeEventListener(pickerId);
-		}
-		picking = false;
-		pickSequence++;
-	}
-
 	async function getPanelState(): Promise<{
 		path?: GroundGuide['path'];
 		net?: string;
 		layer?: number;
-		layerName?: string;
+		source?: string;
+		layers: Awaited<ReturnType<typeof readCopperLayers>>;
 		rule?: ViaRule;
 		message: string;
 	}> {
-		const layerNames = await readCopperLayerNames(boardId);
+		const layers = await readCopperLayers(boardId);
 		const selected = guide;
 		const rule = await readViaRule(boardId, selected?.net ?? 'GND');
 		if (selected !== guide) {
@@ -168,103 +154,43 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 			path: selected?.path,
 			net: selected?.net,
 			layer: selected?.layer,
-			layerName: selected ? layerNames[selected.layer] : undefined,
+			source: selected?.source,
+			layers,
 			rule,
 			message: guideMessage,
 		};
 	}
 
-	async function showGuide() {
-		updatingGuide = true;
-		try {
-			const state = await getPanelState();
-			await eda.sys_IFrame.showIFrame(windowId);
-			if (!disposed && guide?.path === state.path) {
-				bus.publish(eventTopic, { action: 'guide', state });
-			}
-		}
-		catch (error) {
-			await eda.sys_IFrame.showIFrame(windowId);
-			bus.publish(eventTopic, { action: 'resume', error: errorMessage(error) });
-		}
-		finally {
-			updatingGuide = false;
-		}
-	}
-
-	async function focusCanvas() {
-		await assertPcb(boardId);
-		if (!await eda.sys_IFrame.hideIFrame(windowId)) {
-			throw new Error('无法返回 PCB 画布。');
-		}
-		try {
-			if (page.tabId) {
-				await eda.dmt_EditorControl.activateDocument(page.tabId);
-			}
-			await assertPcb(boardId);
-		}
-		catch (error) {
-			await eda.sys_IFrame.showIFrame(windowId);
-			throw error;
-		}
-	}
-
-	async function beginPicking() {
-		stopPicking();
-		await focusCanvas();
-		const sequence = pickSequence;
-		picking = true;
-		let processing = false;
-		try {
-			await eda.pcb_SelectControl.clearSelected();
-			// The 4.1 host accepts the public event contract without exposing EPCB_MouseEventType.
-			eda.pcb_Event.addMouseEventListener(pickerId, 'all', async (event, items) => {
-				if (event !== 'selected' || processing || sequence !== pickSequence || disposed) {
-					return;
-				}
-				processing = true;
-				try {
-					const ids = Array.isArray(items) ? items.filter(item => item.primitiveType === EPCB_PrimitiveType.LINE).map(item => item.primitiveId) : [];
-					const picked = await readPickedGuide(ids);
-					await assertPcb(boardId);
-					if (sequence !== pickSequence || disposed) {
-						return;
-					}
-					stopPicking();
-					adoptPickedGuide(picked);
-					await showGuide();
-				}
-				catch (error) {
-					toast(errorMessage(error), ESYS_ToastMessageType.WARNING);
-				}
-				finally {
-					processing = false;
-				}
-			});
-			if (!eda.pcb_Event.isEventListenerAlreadyExist(pickerId)) {
-				throw new Error('EDA 未注册画布拾取事件。');
-			}
-		}
-		catch (error) {
-			stopPicking();
-			await eda.sys_IFrame.showIFrame(windowId);
-			throw error;
-		}
-		toast('点击一段有网络的 PCB 铜线。如果面板未返回，保持选中并再次打开「沿地线布孔」。');
-	}
-
-	async function readPickedGuide(ids: Array<string> = []) {
-		if (ids.length === 1) {
-			return pickGroundGuide(boardId, ids[0]);
-		}
-		const selected = await readGroundGuide(boardId, ids.length > 1 ? ids : undefined);
-		return selected.ids.length === 1 ? pickGroundGuide(boardId, selected.ids[0]) : { guide: selected, fork: false };
-	}
-
-	function adoptPickedGuide(picked: Awaited<ReturnType<typeof readPickedGuide>>) {
+	function adoptPickedGuide(picked: NonNullable<typeof offered>) {
 		session.invalidate();
 		guide = picked.guide;
-		guideMessage = picked.fork ? '路径已在分叉处停止。可在 PCB 上预选指定线段来跨过分叉。' : '';
+		guideMessage = picked.fork ? '导引止于分叉处。可多选线段指定范围。' : '';
+	}
+
+	function clearOffer() {
+		selectionId++;
+		offered = undefined;
+	}
+
+	async function offerSelection(id: number, clicked: Array<string> = []) {
+		try {
+			const picked = await readCanvasGuide(boardId, clicked);
+			if (id !== selectionId || disposed || isBusy()) {
+				return;
+			}
+			if (picked && (picking || !guide || !picked.guide.ids.every(id => guide?.ids.includes(id)))) {
+				offered = picked;
+				bus.publish(eventTopic, { action: 'selection', selectionId: id });
+			}
+			else {
+				bus.publish(eventTopic, { action: 'selectionCleared' });
+			}
+		}
+		catch (error) {
+			if (id === selectionId && !disposed && !isBusy()) {
+				bus.publish(eventTopic, { action: 'selectionCleared', error: errorMessage(error) });
+			}
+		}
 	}
 
 	const subscription = bus.subscribe(requestTopic, (request: PanelRequest) => {
@@ -275,7 +201,10 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 
 	function dispose() {
 		disposed = true;
-		stopPicking();
+		clearOffer();
+		if (watchingSelection) {
+			eda.pcb_Event.removeEventListener(pickerId);
+		}
 		if (watchingDeletes) {
 			eda.pcb_Event.removeEventListener(deleteListenerId);
 		}
@@ -288,51 +217,109 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	async function handleRequest(request: PanelRequest) {
 		const previous = guide;
 		try {
-			if (removingGuide) {
-				throw new Error('正在移除导引铜线，请稍候。');
+			if (removing || updatingGuide) {
+				throw new Error('正在处理导引铜线，请稍候。');
 			}
 			let value;
 			switch (request.action) {
 				case 'ready':
-					await initialGuide;
+					try {
+						const picked = await readCanvasGuide(boardId);
+						if (picked) {
+							adoptPickedGuide(picked);
+						}
+					}
+					catch (error) {
+						guideMessage = errorMessage(error);
+					}
 					value = await getPanelState();
+					ready = true;
+					break;
+				case 'useSelection':
+					await assertPcb(boardId);
+					if (request.selectionId === selectionId && offered) {
+						adoptPickedGuide(offered);
+						clearOffer();
+						picking = false;
+						value = await getPanelState();
+					}
 					break;
 				case 'preview':
 					value = await session.preview(request.settings);
 					break;
-				case 'apply':
-					value = await session.apply(request.token);
+				case 'apply': {
+					if (offered || picking) {
+						throw new Error('请先确认导线范围。');
+					}
+					clearOffer();
+					updatingGuide = true;
+					try {
+						const result = await session.apply(request.token);
+						value = result;
+						if (result.status === 'applied' && previous) {
+							try {
+								guide = await recoverGroundGuide(boardId, previous.net, result.layer, result.path);
+								value = { ...result, path: guide.path, source: guide.source };
+							}
+							catch {
+								const guideMessage = '请重新选中导线，确认当前范围。';
+								forgetGuide(previous, guideMessage);
+								value = { ...result, guideMessage };
+							}
+						}
+					}
+					finally {
+						updatingGuide = false;
+					}
 					break;
+				}
 				case 'removeGuide':
 					if (!previous) {
 						throw new Error('请先拾取要移除的导引铜线。');
 					}
-					if (startingMode || picking || updatingGuide || session.isApplying()) {
-						throw new Error('请先结束当前操作。');
+					if (offered || picking) {
+						throw new Error('请先确认导线范围。');
 					}
-					removingGuide = true;
+					removing = true;
+					clearOffer();
 					session.invalidate();
 					try {
-						const count = await removeGroundGuide(boardId, previous);
-						value = `已移除 ${count} 段导引铜线。在 PCB 画布按一次 Ctrl+Z 可恢复铜线。`;
+						const count = await removeGroundGuide(boardId, previous, request.source);
+						value = `已移除 ${count} 段导线 · Ctrl+Z 可撤销`;
 						forgetGuide(previous, value);
 					}
 					finally {
-						removingGuide = false;
+						removing = false;
+					}
+					break;
+				case 'removeVias':
+					if (!previous || offered || picking) {
+						throw new Error('请先确认导线范围。');
+					}
+					removing = true;
+					clearOffer();
+					try {
+						const count = await removeAlongVias(boardId, previous, request.source);
+						if (count > 0) {
+							session.invalidate();
+						}
+						value = count;
+					}
+					finally {
+						removing = false;
 					}
 					break;
 				case 'pick':
-					if (startingMode || picking) {
-						throw new Error('请先结束当前画布操作。');
+					if (!watchingSelection) {
+						throw new Error('无法监听画布。请先在 PCB 上选线，再打开工具。');
 					}
-					startingMode = true;
-					try {
-						session.invalidate();
-						await beginPicking();
-					}
-					finally {
-						startingMode = false;
-					}
+					await assertPcb(boardId);
+					clearOffer();
+					picking = true;
+					break;
+				case 'cancelPick':
+					clearOffer();
+					picking = false;
 					break;
 				case 'locate':
 					if (![request.point.x, request.point.y].every(Number.isFinite)) {
@@ -352,12 +339,35 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	}
 
 	try {
+		// The 4.1 host accepts the literal event names without exposing the enum.
+		eda.pcb_Event.addMouseEventListener(pickerId, 'all', async (event, items) => {
+			if ((event !== 'selected' && event !== 'clearSelected') || !ready || disposed || isBusy()) {
+				return;
+			}
+			clearOffer();
+			const id = selectionId;
+			if ((await currentPcbPage().catch(() => undefined))?.id !== boardId || id !== selectionId || disposed || isBusy()) {
+				return;
+			}
+			if (event === 'clearSelected') {
+				bus.publish(eventTopic, { action: 'selectionCleared' });
+			}
+			else if (event === 'selected') {
+				const ids = Array.isArray(items) ? items.filter(item => item.primitiveType === EPCB_PrimitiveType.LINE).map(item => item.primitiveId) : [];
+				await offerSelection(id, ids);
+			}
+		});
+		watchingSelection = eda.pcb_Event.isEventListenerAlreadyExist(pickerId);
+	}
+	catch {
+		// Opening the menu still reads the current canvas selection.
+	}
+
+	try {
 		eda.pcb_Event.addPrimitiveEventListener(deleteListenerId, 'all', async (event, items) => {
 			const previous = guide;
-			if (!removingGuide && event === 'delete' && previous && Array.isArray(items) && items.some(item => previous.ids.includes(item.primitiveId))) {
-				if ((await currentPcbPage().catch(() => undefined))?.id === boardId && !removingGuide) {
-					forgetGuide(previous);
-				}
+			if (!updatingGuide && !removing && event === 'delete' && previous && Array.isArray(items) && items.some(item => previous.ids.includes(item.primitiveId))) {
+				await revalidateGuide(previous);
 			}
 		});
 		watchingDeletes = true;
@@ -366,34 +376,25 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		// Revalidate the pinned IDs during preview and on return to the panel.
 	}
 
-	const isBusy = () => startingMode || updatingGuide || removingGuide || session.isApplying();
 	panel = {
 		boardId,
 		dispose,
 		busy: isBusy,
 		resume: async () => {
-			const wasPicking = picking;
-			stopPicking();
-			if (wasPicking && (await eda.pcb_SelectControl.getAllSelectedPrimitives()).length) {
-				try {
-					adoptPickedGuide(await readPickedGuide());
-					await showGuide();
-					return;
-				}
-				catch (error) {
-					await eda.sys_IFrame.showIFrame(windowId);
-					bus.publish(eventTopic, { action: 'resume', error: errorMessage(error) });
-					return;
-				}
-			}
 			await eda.sys_IFrame.showIFrame(windowId);
-			bus.publish(eventTopic, { action: 'resume' });
-			void revalidateGuide();
+			clearOffer();
+			await offerSelection(selectionId);
+			if (!offered) {
+				bus.publish(eventTopic, { action: 'resume' });
+			}
 		},
 	};
 
 	try {
-		const opened = await eda.sys_IFrame.openIFrame('/iframe/index.html', 650, 530, windowId, {
+		const viewport = eda.sys_Window?.getViewportSize?.();
+		const width = viewport ? Math.min(740, Math.max(1, viewport.width - 32)) : 740;
+		const height = viewport ? Math.min(700, Math.max(1, viewport.height - 56)) : 700;
+		const opened = await eda.sys_IFrame.openIFrame('/iframe/index.html', width, height, windowId, {
 			title: '沿地线布孔',
 			grayscaleMask: false,
 			onBeforeCloseCallFn: () => !isBusy(),

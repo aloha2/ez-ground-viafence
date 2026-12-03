@@ -7,6 +7,7 @@ export interface ViaSettings {
 	pitch: number;
 	clearance: number;
 	width?: number;
+	layer?: number;
 }
 
 export interface ExistingVia extends Point {
@@ -51,13 +52,13 @@ export function validateSettings(settings: ViaSettings): void {
 		throw new Error('请输入有效的毫米数值。');
 	}
 	if (hole <= 0 || diameter <= hole) {
-		throw new Error('过孔内径须大于 0，外径须大于内径。');
+		throw new Error('过孔内径须大于 0，过孔外径须大于过孔内径。');
 	}
 	if (pitch <= 0 || clearance < 0) {
 		throw new Error('孔中心距须大于 0，过孔避让间距须大于或等于 0。');
 	}
 	if (width !== undefined && (!Number.isFinite(width) || width <= 0)) {
-		throw new Error('导引线宽须大于 0。');
+		throw new Error('导线宽度须大于 0。');
 	}
 }
 
@@ -82,20 +83,10 @@ function anchorsAlong(path: Path): Array<number> {
 	return anchors;
 }
 
-export function planVias(path: Path, settings: ViaSettings, constraints: LayoutConstraints): ViaPlan {
-	validateSettings(settings);
-	if (path.length / settings.pitch > 10000) {
-		throw new Error('这条路径的候选孔位过多，请增大孔中心距或分段预览。');
-	}
-	const { diameter, pitch, clearance } = settings;
-	const radius = diameter / 2;
-	const minimumNewViaDistance = diameter + clearance;
-	const roundingTolerance = 1e-9;
-	const placements: Array<ViaPosition> = [];
-	const skipped: Array<SkippedVia> = [];
+export function partitionGuideVias(path: Path, vias: Array<ExistingVia>) {
 	const removals: ViaPlan['removals'] = [];
 	const remaining: Array<ExistingVia> = [];
-	for (const via of constraints.vias) {
+	for (const via of vias) {
 		if (!via.sameNet || !via.replaceable) {
 			remaining.push(via);
 			continue;
@@ -108,6 +99,22 @@ export function planVias(path: Path, settings: ViaSettings, constraints: LayoutC
 			remaining.push(via);
 		}
 	}
+	removals.sort((a, b) => a.along - b.along || a.id.localeCompare(b.id));
+	return { removals, remaining };
+}
+
+export function planVias(path: Path, settings: ViaSettings, constraints: LayoutConstraints): ViaPlan {
+	validateSettings(settings);
+	if (path.length / settings.pitch > 10000) {
+		throw new Error('这条路径的候选孔位过多，请增大孔中心距或分段预览。');
+	}
+	const { diameter, pitch, clearance } = settings;
+	const radius = diameter / 2;
+	const minimumNewViaDistance = diameter + clearance;
+	const roundingTolerance = 1e-9;
+	const placements: Array<ViaPosition> = [];
+	const skipped: Array<SkippedVia> = [];
+	const { removals, remaining } = partitionGuideVias(path, constraints.vias);
 
 	function blocked(point: Point): string | undefined {
 		if (placements.some(other => distance(point, other) + roundingTolerance < minimumNewViaDistance)) {
@@ -158,7 +165,6 @@ export function planVias(path: Path, settings: ViaSettings, constraints: LayoutC
 	}
 
 	placements.sort((a, b) => a.along - b.along);
-	removals.sort((a, b) => a.along - b.along || a.id.localeCompare(b.id));
 	skipped.sort((a, b) => a.along - b.along);
 	const distances = placements.map(point => point.along);
 	const bounds = path.closed && distances.length ? [...distances, distances[0] + path.length] : [0, ...distances, path.length];

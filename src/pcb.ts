@@ -1,8 +1,9 @@
 import type { BoardSelection, ViaHost } from './commands.ts';
 import type { Path, Point, Segment } from './path.ts';
-import type { LayoutConstraints, Obstacle, ViaSettings } from './via-layout.ts';
+import type { ExistingVia, LayoutConstraints, Obstacle, ViaSettings } from './via-layout.ts';
 import type { ViaRule } from './via-rules.ts';
-import { orderPath, traceGuide } from './path.ts';
+import { coordinateTolerance, coversSegment, distance, orderPath, traceGuide } from './path.ts';
+import { partitionGuideVias } from './via-layout.ts';
 import { mmPerMil, resolveViaRule } from './via-rules.ts';
 
 export interface GroundGuide {
@@ -21,12 +22,29 @@ export interface PcbPage {
 
 export class InvalidGroundGuideError extends Error {
 	constructor() {
-		super('原导引已删除或不再连续，请重新拾取地线。');
+		super('原导引已变化，请重新选中导线。');
+	}
+}
+
+export class GroundGuideChangedError extends Error {
+	constructor() {
+		super('导线已变化，请核对更新后的范围，再移除。');
 	}
 }
 
 function mmPoint(x: number, y: number): Point {
 	return { x: x * mmPerMil, y: y * mmPerMil };
+}
+
+function readVia(via: IPCB_PrimitiveVia, net: string): ExistingVia {
+	return {
+		...mmPoint(via.getState_X(), via.getState_Y()),
+		id: via.getState_PrimitiveId(),
+		diameter: via.getState_Diameter() * mmPerMil,
+		hole: via.getState_HoleDiameter() * mmPerMil,
+		sameNet: via.getState_Net() === net,
+		replaceable: via.getState_ViaType() === EPCB_PrimitiveViaType.VIA && !via.getState_PrimitiveLock(),
+	};
 }
 
 function lineSegment(line: IPCB_PrimitiveLine): Segment {
@@ -170,14 +188,7 @@ async function readObstacles(segments: Array<Segment>, net: string, settings: Vi
 	for (const pad of pads.values()) {
 		obstacles.push(...padObstacles(pad, net));
 	}
-	const vias = allVias.map(via => ({
-		...mmPoint(via.getState_X(), via.getState_Y()),
-		id: via.getState_PrimitiveId(),
-		diameter: via.getState_Diameter() * mmPerMil,
-		hole: via.getState_HoleDiameter() * mmPerMil,
-		sameNet: via.getState_Net() === net,
-		replaceable: via.getState_ViaType() === EPCB_PrimitiveViaType.VIA && !via.getState_PrimitiveLock(),
-	}));
+	const vias = allVias.map(via => readVia(via, net));
 	return { vias, obstacles };
 }
 
@@ -185,12 +196,17 @@ export async function readGroundGuide(boardId: string, ids?: Array<string>): Pro
 	await assertPcb(boardId);
 	const primitives = ids ? await eda.pcb_PrimitiveLine.get(ids) : await eda.pcb_SelectControl.getAllSelectedPrimitives();
 	if (ids && primitives.length !== ids.length) {
-		throw new Error('导引中的铜线已删除或拆分，请重新拾取地线。');
+		throw new Error('选区已变化，请重新选中导线。');
 	}
+	await assertPcb(boardId);
+	return groundGuideFromLines(selectedLines(primitives));
+}
+
+function selectedLines(primitives: Array<IPCB_Primitive>): Array<IPCB_PrimitiveLine> {
 	if (primitives.some(primitive => primitive.getState_PrimitiveType() === EPCB_PrimitiveType.ARC || primitive.getState_PrimitiveType() === EPCB_PrimitiveType.POLYLINE)) {
-		throw new Error('请选择铜线直线段。折角处可选多段直线。');
+		throw new Error('请选择由直线段组成的铜线。');
 	}
-	return groundGuideFromLines(primitives.filter((primitive): primitive is IPCB_PrimitiveLine => primitive.getState_PrimitiveType() === EPCB_PrimitiveType.LINE));
+	return primitives.filter((primitive): primitive is IPCB_PrimitiveLine => primitive.getState_PrimitiveType() === EPCB_PrimitiveType.LINE);
 }
 
 function groundGuideFromLines(lines: Array<IPCB_PrimitiveLine>): GroundGuide {
@@ -211,31 +227,59 @@ function groundGuideFromLines(lines: Array<IPCB_PrimitiveLine>): GroundGuide {
 	return { ids: inputs.map(line => line.id), net, layer, path, widthLocked, source: JSON.stringify({ net, layer, inputs, widthLocked }) };
 }
 
-export async function pickGroundGuide(boardId: string, lineId: string): Promise<{ guide: GroundGuide; fork: boolean }> {
+export async function readCanvasGuide(boardId: string, clicked: Array<string> = []): Promise<{ guide: GroundGuide; fork: boolean } | undefined> {
 	await assertPcb(boardId);
-	const seed = await eda.pcb_PrimitiveLine.get(lineId);
-	const net = seed?.getState_Net();
-	const layer = seed?.getState_Layer();
-	if (!net || layer === undefined || !isCopper(layer)) {
-		throw new Error('请点击一段已分配网络的铜线。');
+	const selected = selectedLines(await eda.pcb_SelectControl.getAllSelectedPrimitives());
+	const selectedIds = new Set(selected.map(line => line.getState_PrimitiveId()));
+	const lines = clicked.every(id => selectedIds.has(id)) ? selected : await eda.pcb_PrimitiveLine.get([...new Set(clicked)]);
+	if (!lines.length) {
+		return undefined;
 	}
-	const lines = await eda.pcb_PrimitiveLine.getAll(net, layer);
-	const inputs = lines.map(line => ({
+	const net = lines[0].getState_Net();
+	const layer = lines[0].getState_Layer();
+	if (lines.some(line => line.getState_Net() !== net)) {
+		throw new Error('所选铜线包含多个网络，请选同一网络的导线。');
+	}
+	if (!net || !isCopper(layer) || lines.some(line => line.getState_Layer() !== layer)) {
+		throw new Error('请选择同一铜层上已分配网络的导线。');
+	}
+	const ids = lines.map(line => line.getState_PrimitiveId());
+	const copper = await eda.pcb_PrimitiveLine.getAll(net, layer);
+	await assertPcb(boardId);
+	const chosen = new Set(ids);
+	const live = copper.filter(line => chosen.has(line.getState_PrimitiveId()));
+	if (live.length !== ids.length) {
+		try {
+			return { guide: matchGroundGuide(copper, groundGuideFromLines(lines).path), fork: false };
+		}
+		catch {
+			throw new Error('选区已变化，请重新选中导线。');
+		}
+	}
+	if (ids.length > 1) {
+		return { guide: groundGuideFromLines(live), fork: false };
+	}
+	const inputs = copper.map(line => ({
 		id: line.getState_PrimitiveId(),
 		...lineSegment(line),
 	}));
-	const { ids, fork } = traceGuide(inputs, lineId);
-	return { guide: await readGroundGuide(boardId, ids), fork };
+	const traced = traceGuide(inputs, ids[0]);
+	const tracedIds = new Set(traced.ids);
+	return { guide: groundGuideFromLines(copper.filter(line => tracedIds.has(line.getState_PrimitiveId()))), fork: traced.fork };
 }
 
-export async function readCopperLayerNames(boardId: string) {
+export async function readCopperLayers(boardId: string) {
 	await assertPcb(boardId);
 	const [rawLayers, language] = await Promise.all([
 		eda.pcb_Layer.getAllLayers(),
 		eda.sys_I18n?.getCurrentLanguage().catch(() => undefined),
 	]);
 	await assertPcb(boardId);
-	return Object.fromEntries(rawLayers.filter(layer => isCopper(layer.id)).map(layer => [layer.id, displayCopperLayer(layer.id, layer.name, language)]));
+	return rawLayers.filter(isRoutingLayer).map(layer => ({ id: layer.id, name: displayCopperLayer(layer.id, layer.name, language), locked: layer.locked }));
+}
+
+function isRoutingLayer(layer: IPCB_LayerItem): boolean {
+	return isCopper(layer.id) && layer.type === EPCB_LayerType.SIGNAL && layer.layerStatus !== EPCB_LayerStatus.NOT_USED;
 }
 
 function displayCopperLayer(id: number, name: string, language = 'zh-Hans'): string {
@@ -279,22 +323,61 @@ export async function readGroundSelection(boardId: string, settings: ViaSettings
 export async function readPinnedGuide(boardId: string, guide: GroundGuide): Promise<GroundGuide> {
 	await assertPcb(boardId);
 	const ids = new Set(guide.ids);
-	const copper = await eda.pcb_PrimitiveLine.getAll(guide.net, guide.layer);
+	const copper = await eda.pcb_PrimitiveLine.getAll(guide.net);
 	const lines = copper.filter(line => ids.has(line.getState_PrimitiveId()));
 	await assertPcb(boardId);
-	if (lines.length !== ids.size) {
+	if (lines.length === ids.size) {
+		try {
+			const current = groundGuideFromLines(lines);
+			if (current.source === guide.source || sameGuidePath(current.path, guide.path)) {
+				return current;
+			}
+		}
+		catch {
+			// The original IDs may now describe only part of the route.
+		}
+	}
+	return matchGroundGuide(copper.filter(line => line.getState_Layer() === guide.layer), guide.path);
+}
+
+export async function recoverGroundGuide(boardId: string, net: string, layer: number, path: Path): Promise<GroundGuide> {
+	await assertPcb(boardId);
+	if (!isCopper(layer)) {
+		throw new InvalidGroundGuideError();
+	}
+	const lines = await eda.pcb_PrimitiveLine.getAll(net, layer);
+	await assertPcb(boardId);
+	return matchGroundGuide(lines, path);
+}
+
+function sameGuidePath(a: Path, b: Path): boolean {
+	return a.closed === b.closed && a.segments.every(segment => coversSegment(segment, b.segments))
+		&& b.segments.every(segment => coversSegment(segment, a.segments));
+}
+
+function matchGroundGuide(lines: Array<IPCB_PrimitiveLine>, path: Path): GroundGuide {
+	const matches = lines.map(line => ({ line, segment: lineSegment(line) })).filter(({ segment }) => (
+		distance(segment.start, segment.end) > coordinateTolerance && coversSegment(segment, path.segments)
+	));
+	const segments = matches.map(({ segment }) => segment);
+	const totalLength = segments.reduce((sum, segment) => sum + distance(segment.start, segment.end), 0);
+	if (Math.abs(totalLength - path.length) > coordinateTolerance * (segments.length + path.segments.length)
+		|| !path.segments.every(segment => coversSegment(segment, segments))) {
 		throw new InvalidGroundGuideError();
 	}
 	try {
-		return groundGuideFromLines(lines);
+		return groundGuideFromLines(matches.map(({ line }) => line));
 	}
 	catch {
 		throw new InvalidGroundGuideError();
 	}
 }
 
-export async function removeGroundGuide(boardId: string, guide: GroundGuide): Promise<number> {
+export async function removeGroundGuide(boardId: string, guide: GroundGuide, source: string): Promise<number> {
 	const live = await readPinnedGuide(boardId, guide);
+	if (live.source !== source) {
+		throw new GroundGuideChangedError();
+	}
 	const layer = (await eda.pcb_Layer.getAllLayers()).find(layer => layer.id === live.layer);
 	if (live.widthLocked || layer?.locked) {
 		throw new Error('导引铜线或所在铜层已锁定，请解锁后再移除。');
@@ -333,7 +416,60 @@ export async function removeGroundGuide(boardId: string, guide: GroundGuide): Pr
 	}
 }
 
+export async function removeAlongVias(boardId: string, guide: GroundGuide, source: string): Promise<number> {
+	const live = await readPinnedGuide(boardId, guide);
+	if (live.source !== source) {
+		throw new GroundGuideChangedError();
+	}
+	const vias = (await eda.pcb_PrimitiveVia.getAll()).map(via => readVia(via, live.net));
+	await assertPcb(boardId);
+	const { removals } = partitionGuideVias(live.path, vias);
+	if (!removals.length) {
+		return 0;
+	}
+	const ids = new Set(removals.map(via => via.id));
+	const { groupId } = await eda.pcb_Document.beginCommandGroup('EZ包地线：移除沿线过孔');
+	if (!groupId) {
+		throw new Error('EDA 未返回命令组。');
+	}
+	const host = pcbViaHost(boardId);
+	try {
+		await host.remove(boardId, [...ids]);
+		await assertPcb(boardId);
+		const remaining = await eda.pcb_PrimitiveVia.getAll();
+		if (remaining.some(via => ids.has(via.getState_PrimitiveId()))) {
+			throw new Error('EDA 未能移除全部过孔。');
+		}
+		if (!await host.commit(groupId, boardId)) {
+			throw new Error('EDA 未能提交过孔移除操作。');
+		}
+		return ids.size;
+	}
+	catch (cause) {
+		try {
+			if (!await host.rollback(groupId)) {
+				throw new Error('EDA 返回失败。');
+			}
+		}
+		catch (error) {
+			throw new AggregateError([cause, error], '移除操作回滚失败，请在原 PCB 检查过孔。');
+		}
+		throw cause;
+	}
+}
+
 async function readSelectionObstacles(boardId: string, settings: ViaSettings, { path, net, layer, source, ids, widthLocked }: GroundGuide): Promise<BoardSelection> {
+	if (settings.width !== undefined || settings.layer !== undefined) {
+		const layers = await eda.pcb_Layer.getAllLayers();
+		widthLocked ||= Boolean(layers.find(item => item.id === layer)?.locked);
+		if (settings.layer !== undefined && settings.layer !== layer) {
+			const target = layers.find(item => item.id === settings.layer && isRoutingLayer(item));
+			if (!target || target.locked) {
+				throw new Error('目标板层须为已启用、可布线且未锁定的铜层。');
+			}
+		}
+	}
+	await assertPcb(boardId);
 	const constraints = await readObstacles(path.segments, net, settings);
 	await assertPcb(boardId);
 	return { boardId, net, layer, path, constraints, source, lineIds: ids, widthLocked };
@@ -348,11 +484,22 @@ export function pcbViaHost(boardId: string, currentGuide?: () => GroundGuide): V
 			await assertPcb(id);
 			return (await eda.pcb_Document.beginCommandGroup('EZ包地线：沿地线布孔')).groupId;
 		},
-		changeWidth: async (id, lines, width) => {
+		changeTrace: async (id, lines, { width, layer }) => {
+			const property: { lineWidth?: number; layer?: TPCB_LayersOfCopper } = {};
+			if (width !== undefined) {
+				property.lineWidth = width / mmPerMil;
+			}
+			if (layer !== undefined) {
+				if (!isCopper(layer)) {
+					throw new Error('目标板层须为铜层。');
+				}
+				property.layer = layer;
+			}
 			for (const line of lines) {
 				await assertPcb(id);
-				if (!await eda.pcb_PrimitiveLine.modify(line, { lineWidth: width / mmPerMil })) {
-					throw new Error('EDA 未能修改导引线宽。');
+				const updated = await eda.pcb_PrimitiveLine.modify(line, property);
+				if (!updated || (layer !== undefined && updated.getState_Layer() !== layer)) {
+					throw new Error('EDA 未能修改导线宽度或板层。');
 				}
 			}
 		},

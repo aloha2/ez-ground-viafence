@@ -2,37 +2,45 @@
 
 const form = document.querySelector('#settings');
 const pickButton = document.querySelector('#pick');
+const pickLabel = document.querySelector('#pick-label');
+const useSelectionButton = document.querySelector('#use-selection');
+const retryPreviewButton = document.querySelector('#retry-preview');
 const applyButton = document.querySelector('#apply');
 const removeGuideButton = document.querySelector('#remove-guide');
+const removeViasButton = document.querySelector('#remove-vias');
 const widthInput = document.querySelector('#width');
+const matchWidthButton = document.querySelector('#match-width');
+const layerSelect = document.querySelector('#trace-layer');
 const unitSelect = document.querySelector('#unit');
 const drawing = document.querySelector('#preview');
 const dimensionDrawing = document.querySelector('#dimensions');
 const issues = document.querySelector('#issues');
 const status = document.querySelector('#status');
 const guideNote = document.querySelector('#guide-note');
-const ruleSource = document.querySelector('#rule-source');
-const widthWarning = document.querySelector('#width-warning');
 const fields = Object.fromEntries(['hole', 'diameter', 'pitch', 'clearance'].map(key => [key, document.getElementById(key)]));
-const requestTopic = 'ez-ground-vias.v5.request';
-const replyTopic = 'ez-ground-vias.v5.reply';
-const eventTopic = 'ez-ground-vias.v5.event';
+const requestTopic = 'ez-ground-vias.v5_5.request';
+const replyTopic = 'ez-ground-vias.v5_5.reply';
+const eventTopic = 'ez-ground-vias.v5_5.event';
 const bus = typeof eda === 'undefined' ? undefined : eda.sys_MessageBus;
 const pending = new Map();
 const mmPerMil = 0.0254;
 let serial = 0;
 let unit = 'mil';
 let widthOverride;
+let layerOverride;
+let copperLayers = [];
 const values = { hole: Number.NaN, diameter: Number.NaN, pitch: 100 * mmPerMil, clearance: 20 * mmPerMil };
 let guide;
-let rule;
 let customDiameter = false;
 let formReady = false;
 let choosingOnCanvas = false;
+let offeredSelection;
+let selectionError = '';
+let previewFailed = false;
 let actionBusy = false;
 let previewInFlight = 0;
 let revision = 0;
-let queuedRevision = 0;
+let queuedPreview;
 let debounce;
 let preview;
 let validPreview = false;
@@ -45,12 +53,22 @@ function notify(message, error = false) {
 
 function syncControls() {
 	const locked = !formReady || actionBusy || choosingOnCanvas;
-	pickButton.disabled = locked;
+	const targetPending = offeredSelection !== undefined || Boolean(selectionError);
+	pickButton.disabled = !formReady || actionBusy;
+	pickLabel.textContent = choosingOnCanvas ? '取消拾取' : '拾取地线';
+	pickButton.toggleAttribute('data-picking', choosingOnCanvas);
+	useSelectionButton.hidden = offeredSelection === undefined;
+	useSelectionButton.disabled = actionBusy;
+	retryPreviewButton.hidden = !previewFailed || !guide || targetPending;
+	retryPreviewButton.disabled = locked;
 	unitSelect.disabled = locked;
 	widthInput.disabled = locked || !guide;
-	removeGuideButton.disabled = locked || !guide;
-	applyButton.disabled = locked || !validPreview || !preview || (!preview.plan.placements.length && !preview.widthChanged);
-	applyButton.textContent = preview?.plan.removals.length ? '重新布孔' : '应用';
+	matchWidthButton.disabled = widthInput.disabled || !Number.isFinite(values.diameter) || values.diameter <= 0;
+	layerSelect.disabled = locked || !guide || !copperLayers.some(layer => !layer.locked && layer.id !== guide.layer);
+	removeGuideButton.disabled = locked || !guide || targetPending || Boolean(previewInFlight);
+	removeViasButton.disabled = removeGuideButton.disabled;
+	applyButton.disabled = locked || targetPending || !validPreview || !preview
+		|| ((!preview.plan.placements.length || preview.viasUnchanged) && !preview.widthChanged && !preview.layerChanged);
 	for (const input of Object.values(fields)) {
 		input.disabled = locked;
 	}
@@ -73,23 +91,24 @@ function displayValue(valueMm) {
 	return Number.isFinite(value) ? value.toFixed(1) : '';
 }
 
+function currentWidth() {
+	const segments = guide?.path.segments;
+	const width = segments?.[0]?.width;
+	return segments?.every(segment => segment.width === width) ? width : Number.NaN;
+}
+
+function changesWidth(width) {
+	return Number.isFinite(width) && width > 0 && Boolean(guide?.path.segments.some(segment => Math.abs(segment.width - width) > 1e-9));
+}
+
 function renderInputs() {
 	for (const [key, input] of Object.entries(fields)) {
 		input.value = displayValue(values[key]);
 	}
-	const segments = guide?.path.segments;
-	const actualWidth = segments?.[0]?.width;
-	const commonWidth = segments?.every(segment => segment.width === actualWidth) ? actualWidth : Number.NaN;
-	widthInput.value = displayValue(widthOverride ?? commonWidth);
+	widthInput.value = displayValue(widthOverride ?? currentWidth());
 	for (const label of document.querySelectorAll('.unit-mark')) {
 		label.textContent = unit;
 	}
-}
-
-function renderRule() {
-	const net = guide?.net ?? 'GND';
-	const scopes = { board: 'PCB 默认规则', net: `${net} 网络规则`, netClass: `${net} 网络类规则` };
-	ruleSource.textContent = customDiameter ? '孔径来源 · 手动输入' : (rule ? `孔径来源 · ${scopes[rule.scope]} · ${rule.name}` : '未读取到过孔尺寸规则，请手动输入内径与外径。');
 }
 
 function request(action, payload = {}) {
@@ -97,7 +116,7 @@ function request(action, payload = {}) {
 	return new Promise((resolve, reject) => {
 		const timer = window.setTimeout(() => {
 			pending.delete(id);
-			reject(new Error('等待编辑器响应超时。请检查当前 PCB 状态后重新打开窗口。'));
+			reject(new Error('编辑器响应超时。'));
 		}, 60000);
 		pending.set(id, { resolve, reject, timer });
 		try {
@@ -168,7 +187,8 @@ function drawDimensions() {
 	ctx.fillText(`内径 ${measurement(current.hole)}`, offset, 36);
 	ctx.fillText(`外径 ${measurement(current.diameter)}`, offset, 55);
 	if (guide) {
-		const narrowest = widthOverride ?? Math.min(...guide.path.segments.map(segment => segment.width));
+		const segments = validPreview ? preview.path.segments : guide.path.segments;
+		const narrowest = widthOverride ?? Math.min(...segments.map(segment => segment.width));
 		const margin = (narrowest - current.diameter) / 2;
 		const label = margin < 0 ? '铜环最大单侧超出' : '最小铜边余量';
 		ctx.fillText(`${label} ${measurement(Math.abs(margin))}`, offset, 74);
@@ -204,7 +224,7 @@ function drawPreview() {
 	const inner = Math.max(1, outer * appliedSettings.hole / appliedSettings.diameter);
 	ctx.strokeStyle = '#f29a58';
 	ctx.lineWidth = 1.5;
-	for (const point of plan.removals) {
+	for (const point of preview.viasUnchanged ? [] : plan.removals) {
 		const radius = Math.max(4, point.diameter * scale / 2, outer + 2);
 		ctx.beginPath();
 		ctx.arc(x(point), y(point), radius, 0, 2 * Math.PI);
@@ -226,17 +246,36 @@ function drawPreview() {
 	}
 }
 
-function drawIssues(data) {
-	issues.replaceChildren();
-	for (const { point, description } of data) {
-		const button = document.createElement('button');
-		button.type = 'button';
-		button.textContent = description;
-		button.title = `定位到 (${measurement(point.x)}, ${measurement(point.y)})`;
-		button.addEventListener('click', () => locate(point));
-		issues.append(button);
+function renderIssues(skipped) {
+	const counts = new Map();
+	for (const { reason } of skipped) {
+		counts.set(reason, (counts.get(reason) ?? 0) + 1);
 	}
-	issues.hidden = data.length === 0;
+	issues.replaceChildren(...Array.from(counts, ([reason, count]) => {
+		const item = document.createElement('li');
+		item.textContent = `${reason} · ${count} 处`;
+		return item;
+	}));
+	issues.hidden = counts.size === 0;
+}
+
+function layerName(id) {
+	return copperLayers.find(layer => layer.id === id)?.name ?? (id === 1 ? '顶层' : (id === 2 ? '底层' : `内层 ${id - 14}`));
+}
+
+function renderLayerOptions() {
+	const options = guide ? copperLayers : [];
+	const current = guide?.layer;
+	const selected = layerOverride ?? current;
+	const items = options.some(layer => layer.id === current) ? options : [{ id: current ?? '', name: current === undefined ? '—' : layerName(current) }, ...options];
+	layerSelect.replaceChildren(...items.map((layer) => {
+		const option = document.createElement('option');
+		option.value = String(layer.id);
+		option.textContent = layer.name;
+		option.disabled = Boolean(layer.locked && layer.id !== current);
+		return option;
+	}));
+	layerSelect.value = String(selected ?? '');
 }
 
 function renderGuide() {
@@ -244,16 +283,15 @@ function renderGuide() {
 	const length = document.querySelector('#length');
 	if (guide) {
 		const { layer, path, net } = guide;
-		const layerName = guide.layerName ?? (layer === 1 ? '顶层' : (layer === 2 ? '底层' : `内层 ${layer - 14}`));
 		const segments = path.closed ? '闭环' : `${path.segments.length} 段`;
-		selection.textContent = [net, layerName, segments].join(' · ');
+		selection.textContent = [net, layerName(layer), segments].join(' · ');
 		length.textContent = `路径 ${measurement(path.length)}`;
 	}
 	else {
 		selection.textContent = '未选地线';
 		length.textContent = '';
 	}
-	const note = guide?.message || '';
+	const note = selectionError || guide?.message || '';
 	guideNote.textContent = note;
 	guideNote.hidden = !note;
 }
@@ -262,21 +300,25 @@ function clearPreview() {
 	previewInFlight = 0;
 	preview = undefined;
 	invalidatePreview();
-	for (const [id, label] of [['new-count', '新孔'], ['remove-count', '移除旧孔'], ['skip-count', '跳过']]) {
+	for (const [id, label] of [['new-count', '将放置'], ['remove-count', '将移除'], ['skip-count', '跳过']]) {
 		document.getElementById(id).textContent = `${label} —`;
 	}
 	document.querySelector('#spacing').textContent = '点击预览中的孔位可定位到 PCB。';
-	drawIssues([]);
+	renderIssues([]);
 	drawPreview();
 }
 
 function clearGuide(message) {
 	guide = undefined;
+	offeredSelection = undefined;
+	selectionError = '';
 	widthOverride = undefined;
+	layerOverride = undefined;
 	choosingOnCanvas = false;
 	clearPreview();
 	renderInputs();
 	renderGuide();
+	renderLayerOptions();
 	drawDimensions();
 	syncControls();
 	notify(message);
@@ -286,20 +328,18 @@ function showState(state) {
 	formReady = true;
 	choosingOnCanvas = false;
 	guide = state.path ? state : undefined;
+	selectionError = state.path ? '' : state.message || '';
 	widthOverride = undefined;
-	rule = state.rule;
+	layerOverride = undefined;
+	copperLayers = state.layers ?? [];
 	if (!customDiameter) {
-		values.hole = rule?.hole ?? Number.NaN;
-		values.diameter = rule?.diameter ?? Number.NaN;
+		values.hole = state.rule?.hole ?? Number.NaN;
+		values.diameter = state.rule?.diameter ?? Number.NaN;
 	}
 	clearPreview();
 	renderInputs();
-	renderRule();
 	renderGuide();
-	if (!guide && state.message) {
-		guideNote.textContent = state.message;
-		guideNote.hidden = false;
-	}
+	renderLayerOptions();
 	schedulePreview();
 }
 
@@ -310,83 +350,98 @@ function renderSpacing() {
 	}
 }
 
-function showPreview(value) {
+function showPreview(value, message = '') {
 	preview = value;
 	validPreview = true;
 	drawing.removeAttribute('data-outdated');
 	const { plan } = value;
-	widthWarning.hidden = !plan.overhangCount;
-	widthWarning.textContent = plan.overhangCount ? `${plan.overhangCount} 颗过孔的铜环会伸出导引铜线。孔位仍沿导引中心线放置。` : '';
+	if (guide) {
+		guide.path = value.guidePath;
+		guide.source = value.source;
+		guide.net = value.net;
+		if (value.layer !== guide.layer) {
+			guide.layer = value.layer;
+			if (layerOverride === value.layer) {
+				layerOverride = undefined;
+			}
+			renderLayerOptions();
+		}
+		if (widthOverride === undefined && document.activeElement !== widthInput) {
+			widthInput.value = displayValue(currentWidth());
+		}
+	}
 	renderGuide();
-	document.querySelector('#new-count').textContent = `新孔 ${plan.placements.length}`;
-	document.querySelector('#remove-count').textContent = `移除旧孔 ${plan.removals.length}`;
+	document.querySelector('#new-count').textContent = `${value.viasUnchanged ? '现有孔' : '将放置'} ${plan.placements.length}`;
+	document.querySelector('#remove-count').textContent = `将移除 ${value.viasUnchanged ? 0 : plan.removals.length}`;
 	document.querySelector('#skip-count').textContent = `跳过 ${plan.skipped.length}`;
 	renderSpacing();
-	drawIssues(plan.skipped.map(point => ({ point, description: `${point.reason} · ${measurement(point.along)}` })));
+	renderIssues(plan.skipped);
 	drawDimensions();
 	drawPreview();
+	const guideChanged = value.widthChanged || value.layerChanged;
+	let detail = '';
 	if (!plan.placements.length) {
-		notify(value.widthChanged ? '没有可放置的新孔。本次只改变线宽，保留旧孔。' : '没有可放置的新孔，请检查跳孔原因或调整尺寸。');
+		detail = guideChanged ? '无可用孔位 · 将只修改导线' : '无可用孔位，请调整参数。';
 	}
-	else {
-		notify('预览已更新');
+	else if (value.viasUnchanged && !guideChanged) {
+		detail = '孔位和尺寸无需更改';
 	}
+	notify([message, detail].filter(Boolean).join(' · '));
 }
 
 function invalidatePreview() {
 	validPreview = false;
-	widthWarning.hidden = true;
+	previewFailed = false;
 	drawing.toggleAttribute('data-outdated', Boolean(preview));
-	queuedRevision = 0;
+	queuedPreview = undefined;
 	window.clearTimeout(debounce);
 	return ++revision;
 }
 
-function schedulePreview() {
+function schedulePreview(message = '') {
 	const requested = invalidatePreview();
 	drawDimensions();
 	syncControls();
-	if (choosingOnCanvas || !guide) {
-		if (!choosingOnCanvas) {
-			notify('请拾取 PCB 上已分配网络的铜线。');
-		}
+	if (choosingOnCanvas || selectionError || offeredSelection !== undefined || !guide) {
+		notify(message);
 		return;
 	}
 	const { hole, diameter, pitch, clearance } = values;
 	if (widthOverride !== undefined && (!Number.isFinite(widthOverride) || widthOverride <= 0)) {
-		notify('导引线宽须大于 0。留空可保留现有线宽。', true);
+		notify([message, '导线宽度须大于 0。留空可保留现有线宽。'].filter(Boolean).join(' · '), true);
 		return;
 	}
 	if (!Object.values(values).every(Number.isFinite) || hole <= 0 || diameter <= hole || pitch <= 0 || clearance < 0) {
-		notify('请填写有效参数。外径须大于内径，孔中心距须大于 0。', true);
+		notify([message, '请输入有效的孔径和间距。'].filter(Boolean).join(' · '), true);
 		return;
 	}
-	notify('正在更新预览…');
+	notify(message || '正在更新预览…');
 	debounce = window.setTimeout(() => {
 		if (requested === revision) {
-			queuedRevision = requested;
+			queuedPreview = { revision: requested, message };
 			void refreshPreview();
 		}
 	}, 150);
 }
 
 async function refreshPreview() {
-	if (previewInFlight || actionBusy || !queuedRevision) {
+	if (previewInFlight || actionBusy || !queuedPreview) {
 		return;
 	}
-	const requested = queuedRevision;
-	queuedRevision = 0;
+	const { revision: requested, message } = queuedPreview;
+	queuedPreview = undefined;
 	previewInFlight = requested;
 	syncControls();
 	try {
-		const result = await request('preview', { settings: { ...values, width: widthOverride } });
+		const result = await request('preview', { settings: { ...values, width: widthOverride, layer: layerOverride } });
 		if (requested === revision) {
-			showPreview(result);
+			showPreview(result, message);
 		}
 	}
 	catch (error) {
 		if (requested === revision) {
-			notify(error.message, true);
+			previewFailed = true;
+			notify([message, error.message].filter(Boolean).join(' · '), true);
 		}
 	}
 	finally {
@@ -411,34 +466,81 @@ async function locate(point) {
 }
 
 async function pickGuide() {
-	if (actionBusy || choosingOnCanvas) {
+	if (actionBusy) {
 		return;
 	}
-	const previousPreviewWasValid = validPreview;
+	const cancel = choosingOnCanvas;
+	actionBusy = true;
+	previewInFlight = 0;
+	offeredSelection = undefined;
+	selectionError = '';
+	invalidatePreview();
+	renderGuide();
+	syncControls();
+	try {
+		await request(cancel ? 'cancelPick' : 'pick');
+		choosingOnCanvas = !cancel;
+		if (choosingOnCanvas) {
+			notify('在画布上选择导线。');
+		}
+		else {
+			schedulePreview();
+		}
+	}
+	catch (error) {
+		if (!cancel) {
+			schedulePreview();
+		}
+		notify(error.message, true);
+	}
+	finally {
+		actionBusy = false;
+		syncControls();
+		acceptSelectionIfReady();
+		void refreshPreview();
+	}
+}
+
+async function acceptSelection() {
+	if (actionBusy || offeredSelection === undefined) {
+		return;
+	}
+	const selectionId = offeredSelection;
+	offeredSelection = undefined;
 	actionBusy = true;
 	previewInFlight = 0;
 	invalidatePreview();
 	syncControls();
 	try {
-		choosingOnCanvas = true;
-		await request('pick');
+		const state = await request('useSelection', { selectionId });
+		if (state) {
+			showState(state);
+		}
+		else {
+			schedulePreview();
+		}
 	}
 	catch (error) {
-		choosingOnCanvas = false;
-		validPreview = previousPreviewWasValid;
-		drawing.toggleAttribute('data-outdated', Boolean(preview) && !validPreview);
-		notify(error.message, true);
-		return;
+		selectionError = error.message;
+		renderGuide();
 	}
 	finally {
 		actionBusy = false;
 		syncControls();
+		acceptSelectionIfReady();
 		void refreshPreview();
 	}
 }
 
+function acceptSelectionIfReady() {
+	const layerChanged = layerOverride !== undefined && layerOverride !== guide?.layer;
+	if (choosingOnCanvas || (!changesWidth(widthOverride) && !layerChanged)) {
+		void acceptSelection();
+	}
+}
+
 async function apply() {
-	if (actionBusy || choosingOnCanvas || !validPreview || !preview || (!preview.plan.placements.length && !preview.widthChanged)) {
+	if (applyButton.disabled) {
 		return;
 	}
 	actionBusy = true;
@@ -448,20 +550,24 @@ async function apply() {
 	notify('正在应用变更…');
 	try {
 		const result = await request('apply', { token: preview.token });
+		if (result.status === 'refresh') {
+			schedulePreview();
+			return;
+		}
 		if (result.status === 'stale' && guide === appliedGuide) {
 			showPreview(result.preview);
-			notify('PCB 已变，已更新孔位。请核对预览后应用。');
+			if (result.preview.widthChanged || result.preview.layerChanged || (result.preview.plan.placements.length && !result.preview.viasUnchanged)) {
+				notify('PCB 已变化，请核对新预览。');
+			}
 			return;
 		}
 		if (result.status === 'applied') {
 			const changes = [];
 			if (result.widthChanged) {
-				changes.push('已调整导引线宽');
-				if (guide === appliedGuide && guide) {
-					guide.path = preview.path;
-					widthOverride = undefined;
-					renderInputs();
-				}
+				changes.push('已调整导线宽度');
+			}
+			if (result.layerChanged) {
+				changes.push(`已将导线移到${layerName(result.layer)}`);
 			}
 			if (result.removed) {
 				changes.push(`已移除 ${result.removed} 颗旧孔`);
@@ -469,27 +575,39 @@ async function apply() {
 			if (result.count) {
 				changes.push(`已放置 ${result.count} 颗新孔`);
 			}
-			if (guide === appliedGuide && preview) {
+			if (guide && guide === appliedGuide && preview) {
+				guide.path = result.path;
+				guide.layer = result.layer;
+				guide.source = result.source;
+				preview.path = result.path;
+				widthOverride = undefined;
+				layerOverride = undefined;
+				renderGuide();
+				renderInputs();
+				renderLayerOptions();
 				preview.plan.removals = [];
-				widthWarning.hidden = !preview.plan.overhangCount;
-				document.querySelector('#remove-count').textContent = `已移除旧孔 ${result.removed}`;
+				document.querySelector('#new-count').textContent = result.count ? `已放置 ${result.count}` : `现有孔 ${preview.plan.placements.length}`;
+				document.querySelector('#remove-count').textContent = `已移除 ${result.removed}`;
 				drawPreview();
 			}
 			drawing.removeAttribute('data-outdated');
-			notify(`${changes.join('，')}。在 PCB 画布按一次 Ctrl+Z 可撤销。`);
+			notify(`${changes.join(' · ')} · Ctrl+Z 可撤销${result.guideMessage ? `。${result.guideMessage}` : ''}`);
 		}
 	}
 	catch (error) {
+		previewFailed = true;
 		notify(error.message, true);
 	}
 	finally {
 		actionBusy = false;
 		syncControls();
+		acceptSelectionIfReady();
+		void refreshPreview();
 	}
 }
 
 async function removeGuide() {
-	if (actionBusy || choosingOnCanvas || !guide) {
+	if (removeGuideButton.disabled || !guide) {
 		return;
 	}
 	actionBusy = true;
@@ -498,7 +616,7 @@ async function removeGuide() {
 	syncControls();
 	notify('正在移除导引铜线…');
 	try {
-		const message = await request('removeGuide');
+		const message = await request('removeGuide', { source: guide.source });
 		if (guide) {
 			clearGuide(message);
 		}
@@ -512,6 +630,39 @@ async function removeGuide() {
 	finally {
 		actionBusy = false;
 		syncControls();
+		acceptSelectionIfReady();
+		void refreshPreview();
+	}
+}
+
+async function removeVias() {
+	if (removeViasButton.disabled || !guide) {
+		return;
+	}
+	const target = guide;
+	actionBusy = true;
+	syncControls();
+	try {
+		const count = await request('removeVias', { source: target.source });
+		if (count > 0) {
+			clearPreview();
+			schedulePreview(`已移除 ${count} 颗过孔 · 在 PCB 画布按 Ctrl+Z 撤销`);
+		}
+		else {
+			notify('沿线没有可移除的过孔。');
+		}
+	}
+	catch (error) {
+		if (guide === target) {
+			schedulePreview();
+		}
+		notify(error.message, true);
+	}
+	finally {
+		actionBusy = false;
+		syncControls();
+		acceptSelectionIfReady();
+		void refreshPreview();
 	}
 }
 
@@ -531,18 +682,28 @@ if (bus) {
 		}
 	});
 	const updates = bus.subscribe(eventTopic, (event) => {
-		if (event.action === 'guide') {
-			showState(event.state);
+		if (event.action === 'selection') {
+			offeredSelection = event.selectionId;
+			selectionError = '';
+			renderGuide();
+			syncControls();
+			acceptSelectionIfReady();
+		}
+		else if (event.action === 'selectionCleared') {
+			const wasPending = offeredSelection !== undefined || Boolean(selectionError);
+			offeredSelection = undefined;
+			selectionError = event.error || '';
+			renderGuide();
+			syncControls();
+			if (wasPending && !selectionError && !validPreview && !actionBusy && !choosingOnCanvas) {
+				schedulePreview();
+			}
 		}
 		else if (event.action === 'guideRemoved') {
 			clearGuide(event.message);
 		}
 		else if (event.action === 'resume') {
-			choosingOnCanvas = false;
 			schedulePreview();
-			if (event.error) {
-				notify(event.error, true);
-			}
 		}
 	});
 	window.addEventListener('pagehide', () => {
@@ -559,7 +720,11 @@ form.addEventListener('input', (event) => {
 	const key = event.target.id;
 	if (key === 'width') {
 		const value = widthInput.valueAsNumber;
-		widthOverride = widthInput.value === '' && !widthInput.validity?.badInput ? undefined : (unit === 'mil' ? value * mmPerMil : value);
+		const shownWidth = displayValue(currentWidth());
+		const matchesBoard = shownWidth !== '' && value === Number(shownWidth);
+		const cleared = widthInput.value === '' && !widthInput.validity?.badInput;
+		widthOverride = matchesBoard || cleared ? undefined : (unit === 'mil' ? value * mmPerMil : value);
+		acceptSelectionIfReady();
 		schedulePreview();
 		return;
 	}
@@ -571,7 +736,6 @@ form.addEventListener('input', (event) => {
 	values[key] = unit === 'mil' ? displayed * mmPerMil : displayed;
 	if (key === 'hole' || key === 'diameter') {
 		customDiameter = true;
-		renderRule();
 	}
 	schedulePreview();
 });
@@ -593,13 +757,27 @@ unitSelect.addEventListener('change', () => {
 	renderGuide();
 	renderSpacing();
 	drawDimensions();
-	if (validPreview && preview) {
-		drawIssues(preview.plan.skipped.map(point => ({ point, description: `${point.reason} · ${measurement(point.along)}` })));
-	}
 });
 pickButton.addEventListener('click', pickGuide);
+useSelectionButton.addEventListener('click', acceptSelection);
+retryPreviewButton.addEventListener('click', () => schedulePreview());
 applyButton.addEventListener('click', apply);
 removeGuideButton.addEventListener('click', removeGuide);
+removeViasButton.addEventListener('click', removeVias);
+matchWidthButton.addEventListener('click', () => {
+	if (!matchWidthButton.disabled) {
+		widthOverride = changesWidth(values.diameter) ? values.diameter : undefined;
+		widthInput.value = displayValue(values.diameter);
+		acceptSelectionIfReady();
+		schedulePreview();
+	}
+});
+layerSelect.addEventListener('change', () => {
+	const layer = Number(layerSelect.value);
+	layerOverride = layer === guide.layer ? undefined : layer;
+	acceptSelectionIfReady();
+	schedulePreview();
+});
 
 drawing.addEventListener('click', (event) => {
 	let target;
