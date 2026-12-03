@@ -8,6 +8,7 @@ import esbuild from 'esbuild';
 
 import { packageExtension } from '../../build/utils.ts';
 import sdkBuild from '../../config/esbuild.common.ts';
+import extensionConfig from '../../extension.json' with { type: 'json' };
 
 const name = 'ez-ground-via-fence-probe';
 const version = '0.1.0';
@@ -17,7 +18,7 @@ const manifest = {
 	uuid: createHash('sha256').update(name).digest('hex').slice(0, 32),
 	displayName: 'EZ包地线 · 任务 0 探针',
 	description: '在 EZ_TASK0 专用测试 PCB 上核验读线、整批撤销和失败回滚。',
-	publisher: 'underdo9_王乔岳',
+	publisher: extensionConfig.publisher,
 	engines: { eda: '^4.1.93' },
 	license: 'Apache-2.0',
 	categories: 'Other',
