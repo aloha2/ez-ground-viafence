@@ -1,57 +1,35 @@
 {
 	"name": "ez-ground-via-fence",
 	"uuid": "05fa1ba7c3ae43cdafefe079a80ad130",
-	"displayName": "EZ包地线",
-	"description": "拾取 PCB 铜线，按导线网络沿线生成过孔。",
-	"version": "1.6.6",
-	"publisher": "underdo9_王乔岳",
+	"displayName": "EZ包地线 · 沿线布孔",
+	"description": "沿选中的 PCB 导线预览、布置和重铺同网过孔，支持调整线宽、换层及独立删孔。",
+	"version": "0.1.0",
+	"publisher": "aloha2_王乔岳",
 	"engines": {
 		"eda": "^4.1.93"
 	},
 	"license": "Apache-2.0",
 	"repository": {
-		"type": "extension-store",
-		"url": ""
+		"type": "github",
+		"url": "https://github.com/aloha2/ez-ground-viafence"
 	},
-	"categories": "Other",
+	"categories": "PCB",
 	"keywords": [
-		"Tool"
+		"PCB",
+		"包地",
+		"沿线布孔",
+		"过孔",
+		"Via Fence"
 	],
 	"images": {
 		"logo": "./images/logo.png"
 	},
-	"homepage": "",
-	"bugs": "",
+	"homepage": "https://github.com/aloha2/ez-ground-viafence",
+	"bugs": "https://github.com/aloha2/ez-ground-viafence/issues",
 	"activationEvents": {},
 	"entry": "./dist/index",
 	"dependentExtensions": {},
 	"headerMenus": {
-		"home": [
-			{
-				"id": "menuId1",
-				"title": "Ext Menu",
-				"menuItems": [
-					{
-						"id": "About",
-						"title": "About...",
-						"registerFn": "about"
-					}
-				]
-			}
-		],
-		"sch": [
-			{
-				"id": "menuId2",
-				"title": "Ext Menu",
-				"menuItems": [
-					{
-						"id": "About",
-						"title": "About...",
-						"registerFn": "about"
-					}
-				]
-			}
-		],
 		"pcb": [
 			{
 				"id": "menuId3",
@@ -61,11 +39,6 @@
 						"id": "PickGroundTrack",
 						"title": "沿地线布孔",
 						"registerFn": "pickGroundTrack"
-					},
-					{
-						"id": "About",
-						"title": "About...",
-						"registerFn": "about"
 					}
 				]
 			}

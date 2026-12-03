@@ -1,75 +1,76 @@
-# ez-ground-viafence
+<p align="center"><img src="images/logo.png" width="96" height="96" alt="EZ包地线扩展图标"></p>
+<h1 align="center">EZ包地线 · 沿线布孔</h1>
+<p align="center">嘉立创 EDA 专业版扩展。选中一条已分配网络的铜线，即可沿它的中心线预览、布置或重铺同网过孔。</p>
+<p align="center">
+  <a href="https://github.com/aloha2/ez-ground-viafence/releases/latest"><strong>下载扩展</strong></a>
+  · <a href="#三步上手">三步上手</a>
+  · <a href="CHANGELOG.md">更新日志</a>
+</p>
 
-**EZ包地线**是面向嘉立创 EDA 专业版的包地扩展。它沿选中的 PCB 铜线生成同网过孔，并在写入 PCB 前预览孔位和避让结果。
+## 实操演示
 
-从 [GitHub Releases](https://github.com/aloha2/ez-ground-viafence/releases/latest) 下载 `.eext`，在嘉立创 EDA 专业版中通过「高级 → 扩展管理器 → 导入」安装。打开 PCB，选择「EZ包地线 → 沿地线布孔」，拾取已有铜线后即可设置线宽、过孔内外径、孔中心距和过孔避让间距。
+![在嘉立创 EDA 专业版拾取地线、预览孔位并应用布孔](images/showcase-1.gif)
 
-「重新布孔」整批替换导引中心线上同网络、未锁定的普通通孔。改线宽和换孔可一次撤销。铜环宽于导引线时会显示提示，孔位仍沿中心线计算。
+## 安装与打开
 
-- [功能需求与执行计划](docs/superpowers/plans/2026-12-03-ez-ground-via-fence.md)
-- [任务 0 实测记录](docs/superpowers/plans/2026-12-03-ez-task-0-validation.md)
+1. 从 [GitHub Releases](https://github.com/aloha2/ez-ground-viafence/releases/latest) 下载 `.eext`，在嘉立创 EDA 专业版选择「高级 → 扩展管理器 → 导入」。
+2. 打开 PCB，选择「高级 → EZ包地线 → 沿地线布孔」。如果已在扩展管理器勾选「显示在顶部菜单」，可从顶部「EZ包地线」直接进入。
 
-<details>
-<summary>上游 SDK 说明</summary>
+## 三步上手
 
-[简体中文](#) | [English](./README.en.md) | [繁體中文](./README.zh-Hant.md) | [日本語](./README.ja.md) | [Русский](./README.ru.md)
+1. **拾取导线。** 在画布上选中已有铜线，或在扩展面板点击「拾取地线」后选择。
+2. **设置参数。** 调整线宽、孔径和间距，核对预览里的导线范围和孔位。
+3. **应用并布孔。** 点击「应用更改并布孔」，在 PCB 上查看结果。
 
-# easyeda-api-sdk
+[![三步操作标注图。拾取地线、设置参数、应用更改并布孔](images/guide.png)](images/guide.png)
 
-嘉立创EDA & EasyEDA 专业版扩展 API 开发工具
+## 主要功能
 
-<a href="https://github.com/easyeda/easyeda-api-sdk" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/stars/easyeda/easyeda-api-sdk" alt="GitHub Repo Stars" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://github.com/easyeda/easyeda-api-sdk/issues" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/issues/easyeda/easyeda-api-sdk" alt="GitHub Issues" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://github.com/easyeda/easyeda-api-sdk" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/repo-size/easyeda/easyeda-api-sdk" alt="GitHub Repo Size" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://choosealicense.com/licenses/apache-2.0/" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/license/easyeda/easyeda-api-sdk" alt="GitHub License" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://www.npmjs.com/package/@jlceda/pro-api-types" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/npm/v/%40jlceda%2Fpro-api-types?label=pro-api-types" alt="NPM Version" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://www.npmjs.com/package/@jlceda/pro-api-types" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/npm/d18m/%40jlceda%2Fpro-api-types" alt="NPM Downloads" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>
+### 调整参数并实时预览
 
-> [!NOTE]
->
-> 详细开发文档请访问：[https://prodocs.lceda.cn/cn/api/guide/](https://prodocs.lceda.cn/cn/api/guide/)
+调整参数后，预览会自动更新，显示将放置、将移除和跳过的孔位。可点击孔位标记，在 PCB 上定位。
 
-## 进入开发
+| 参数 | 说明 |
+| --- | --- |
+| 导线宽度 | 点击「线宽匹配孔径」可将线宽设为当前过孔外径，应用后生效。留空则保留现有线宽。 |
+| 导线板层 | 可将所选导线移至当前 PCB 已启用、未锁定的信号铜层，应用后生效。 |
+| 过孔内径与外径 | 内径是钻孔直径，外径是铜环外径。若读到适用的 PCB 过孔尺寸规则，面板会自动填入初值。 |
+| 孔中心距 | 沿导线的目标孔距，默认 **100.0 mil**。 |
+| 过孔避让间距 | 过孔铜环与周围过孔、异网导线或焊盘之间的最小边到边净距，默认 **20.0 mil**。 |
 
-本开发工具组包含了用于开发 [嘉立创EDA专业版](https://pro.lceda.cn/) 扩展包的所有环境和工具，并内置了 ESLint 的推荐规则。
+单位默认使用 mil，可切换为 mm。
 
-1. 克隆 [easyeda-api-sdk](https://github.com/easyeda/easyeda-api-sdk) 项目仓库到本地
+### 重铺、删孔与仅留过孔
 
-    Gitee:
+| 想做什么 | 在面板中如何操作 |
+| --- | --- |
+| 重新布孔 | 调整参数后再次点击「应用更改并布孔」，替换沿线符合条件的旧孔。 |
+| 只保留铜线 | 点击「移除沿线过孔」，清除导引中心线上同网、未锁定的普通通孔。 |
+| 只保留过孔 | 布孔后点击「移除导引铜线」，留下板上已有的过孔。 |
 
-    ```shell
-    git clone --depth=1 https://gitee.com/jlceda/easyeda-api-sdk.git
-    ```
+每次布孔、删孔或删线都可在 PCB 画布上按一次 `Ctrl+Z` 撤销。
 
-    GitHub:
+#### 删孔、重铺与仅留过孔实操
 
-    ```shell
-    git clone --depth=1 https://github.com/easyeda/easyeda-api-sdk.git
-    ```
+![移除沿线过孔、再次布孔，然后移除导引铜线以保留过孔](images/showcase-2.gif)
 
-2. 初始化开发环境（安装依赖）
+## 使用要点
 
-    ```shell
-    npm install
-    ```
+- **导线要连续且已有网络。** 多选线段时，确保它们首尾相接，并处于同一铜层、属于同一网络。拾取范围遇到分叉时可多选线段指定范围。
+- **端点和转折优先布孔。** 转角或避让处的实际孔距可能与设定值不同，可在应用前核对孔位和跳过原因。
+- **重铺或删孔前留意手工孔。** 沿线符合条件的过孔可能会被移除，其中也包括手工放置的过孔。应用前可核对预览里的「将移除」数量。
 
-3. 进行些许变更 ...
+## 本地构建
 
-    - 修改文件夹名称为你的项目名称
-    - 参考 [开发指南](https://prodocs.lceda.cn/cn/api/guide/how-to-start.html#ii-%E6%89%A9%E5%B1%95%E9%85%8D%E7%BD%AE%E6%96%87%E4%BB%B6) 修改 `extension.json` 中的 `name`、`displayName`、`description`、`publisher` 字段
-    - 结合 [扩展 API 参考文档](https://prodocs.lceda.cn/cn/api/reference/pro-api.html) 编写你的代码
+在仓库根目录执行以下命令。
 
-> [!NOTE]
->
-> 推荐使用 AI 编程工具，结合官方 SKILL 加快开发进度。详情请查阅：[easyeda-api-skill](https://github.com/easyeda/easyeda-api-skill)
+~~~sh
+npm ci
+npm run build
+~~~
 
-4. 编译扩展包
+安装包生成在 `build/dist/`。项目基于 [easyeda-api-sdk](https://github.com/easyeda/easyeda-api-sdk)。
 
-    ```shell
-    npm run build
-    ```
+[更新日志](CHANGELOG.md) · [反馈问题](https://github.com/aloha2/ez-ground-viafence/issues) · [Apache-2.0 许可证](LICENSE)
 
-5. 在 嘉立创EDA专业版 中安装生成在 `./build/dist/` 下的扩展包
-
-## 开源许可
-
-<a href="https://choosealicense.com/licenses/apache-2.0/" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/license/easyeda/easyeda-api-sdk" alt="GitHub License" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>
-
-本开发工具组使用 [Apache License 2.0](https://choosealicense.com/licenses/apache-2.0/) 开源许可协议，你仅可以将 **嘉立创EDA**、**EasyEDA** 商标信息用于依托于本工具组开发的扩展包的 **功能描述部分** 和 **开源发布的标题部分**。
-
-</details>
+联系作者 [wqyaloha2@gmail.com](mailto:wqyaloha2@gmail.com)

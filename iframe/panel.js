@@ -294,6 +294,7 @@ function renderGuide() {
 	const note = selectionError || guide?.message || '';
 	guideNote.textContent = note;
 	guideNote.hidden = !note;
+	guideNote.toggleAttribute('data-attention', Boolean(selectionError));
 }
 
 function clearPreview() {
@@ -710,7 +711,15 @@ if (bus) {
 		replies.cancel();
 		updates.cancel();
 	}, { once: true });
-	void request('ready').then(showState).catch(error => notify(error.message, true));
+	void request('ready').then((state) => {
+		if (state.about) {
+			const about = document.getElementById('about');
+			about.textContent = `v${state.about.version} · ${state.about.publisher}`;
+			about.title = state.about.name;
+			about.hidden = false;
+		}
+		showState(state);
+	}).catch(error => notify(error.message, true));
 }
 else {
 	notify('请从嘉立创 EDA 的「沿地线布孔」菜单打开。', true);

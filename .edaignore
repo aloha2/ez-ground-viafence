@@ -16,6 +16,10 @@
 /eslint.config.mjs
 /package-lock.json
 /package.json
+/README.en.md
+/README.ja.md
+/README.ru.md
+/README.zh-Hant.md
 /tsconfig.json
 .eslintcache
 debug.log

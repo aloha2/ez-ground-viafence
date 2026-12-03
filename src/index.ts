@@ -50,10 +50,6 @@ function errorMessage(error: unknown): string {
 // eslint-disable-next-line unused-imports/no-unused-vars
 export function activate(status?: 'onStartupFinished', arg?: string): void {}
 
-export function about(): void {
-	eda.sys_Dialog.showInformationMessage(`EZ包地线 v${extensionConfig.version}`, 'EZ包地线');
-}
-
 export async function pickGroundTrack(): Promise<void> {
 	if (opening) {
 		return;
@@ -232,7 +228,14 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 					catch (error) {
 						guideMessage = errorMessage(error);
 					}
-					value = await getPanelState();
+					value = {
+						...await getPanelState(),
+						about: {
+							name: extensionConfig.displayName,
+							version: extensionConfig.version,
+							publisher: extensionConfig.publisher,
+						},
+					};
 					ready = true;
 					break;
 				case 'useSelection':

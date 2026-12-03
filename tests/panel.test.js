@@ -23,14 +23,16 @@ function fixture(ready) {
 	function element(selector) {
 		if (!elements.has(selector)) {
 			const events = new Map();
+			const attributes = new Set();
 			const element = {
 				events,
+				attributes,
 				value: '',
 				clientWidth: 500,
 				clientHeight: 170,
 				addEventListener: (event, fn) => events.set(event, fn),
-				toggleAttribute: noOp,
-				removeAttribute: noOp,
+				toggleAttribute: (name, enabled) => enabled ? attributes.add(name) : attributes.delete(name),
+				removeAttribute: name => attributes.delete(name),
 				replaceChildren: (...children) => { element.children = children; },
 				append: noOp,
 				getContext: () => new Proxy({}, { get: () => noOp }),
@@ -103,8 +105,12 @@ function previewResult(request, token) {
 }
 
 test('empty selection exposes picking and displays project sizing in mil', async () => {
-	const page = fixture({ rule });
+	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.1.0', publisher: 'aloha2_王乔岳' };
+	const page = fixture({ rule, about });
 	await settle();
+	assert.equal(page.element('#about').hidden, false);
+	assert.equal(page.element('#about').textContent, 'v0.1.0 · aloha2_王乔岳');
+	assert.equal(page.element('#about').title, about.name);
 	assert.equal(page.element('#pick').disabled, false);
 	assert.equal(page.element('#selection').textContent, '未选地线');
 	assert.equal(page.element('#hole').value, '8.0');
@@ -113,6 +119,25 @@ test('empty selection exposes picking and displays project sizing in mil', async
 	assert.equal(page.element('#clearance').value, '20.0');
 	assert.equal(page.element('#apply').disabled, true);
 	assert.equal(page.requests.length, 1);
+});
+
+test('highlights selection errors and clears the highlight on a valid selection', async () => {
+	const message = '请选择同一铜层上已分配网络的导线。';
+	const page = fixture({ rule, message });
+	await settle();
+	const note = page.element('#guide-note');
+	assert.equal(note.textContent, message);
+	assert.equal(note.hidden, false);
+	assert.equal(note.attributes.has('data-attention'), true);
+	assert.equal(page.element('#apply').disabled, true);
+
+	page.update({ action: 'selection', selectionId: 1 });
+	const forkNote = '导引止于分叉处。可多选线段指定范围。';
+	page.reply(page.requests.at(-1), { path, layer: 1, net: 'GND', rule, message: forkNote });
+	await settle();
+	assert.equal(note.textContent, forkNote);
+	assert.equal(note.hidden, false);
+	assert.equal(note.attributes.has('data-attention'), false);
 });
 
 test('unit changes preserve the preview and rapid edits only enable the newest result', async () => {

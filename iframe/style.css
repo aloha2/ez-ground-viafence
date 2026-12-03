@@ -28,6 +28,16 @@ header strong { color: var(--ink); margin-inline-start: 6px; }
 .unit { margin-inline-start: auto; display: flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 400; }
 select { padding: 5px 8px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
 .context { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+#guide-note[data-attention] {
+	padding: 7px 10px;
+	border-inline-start: 3px solid var(--pick-border);
+	border-radius: 4px;
+	background: var(--pick-surface);
+	color: var(--pick-ink);
+	font-size: inherit;
+	font-weight: 600;
+	line-height: 1.4;
+}
 fieldset { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); border: 0; padding: 0; margin: 0; gap: 10px; }
 label { display: block; font-weight: 600; }
 label > span { color: var(--muted); font-size: 11px; font-weight: 400; }
@@ -50,6 +60,8 @@ canvas { display: block; width: 100%; }
 #status:empty { display: none; }
 #status[data-error] { color: var(--attention); }
 footer { flex: none; flex-wrap: wrap; justify-content: flex-end; padding: 8px 16px 12px; border-block-start: 1px solid var(--line); }
+#about { margin-inline-end: auto; color: var(--muted); font-size: 12px; }
+.footer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
 button { padding: 6px 12px; border-radius: 4px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
 button:disabled { opacity: 0.5; cursor: default; }
 #pick { display: inline-flex; align-items: center; gap: 6px; color: var(--pick-ink); background: var(--pick-surface); border-color: var(--pick-border); font-weight: 650; }
