@@ -22,14 +22,14 @@ import type { ViaSettings } from './via-layout.ts';
 import type { ViaRule } from './via-rules.ts';
 import extensionConfig from '../extension.json' with { type: 'json' };
 import { createViaSession } from './commands.ts';
-import { assertPcb, currentPcbPage, InvalidGroundGuideError, locateOnPcb, pcbViaHost, pickGroundGuide, readCopperLayerNames, readGroundGuide, readPinnedGuide, readViaRule, requireCommandGroups } from './pcb.ts';
+import { assertPcb, currentPcbPage, InvalidGroundGuideError, locateOnPcb, pcbViaHost, pickGroundGuide, readCopperLayerNames, readGroundGuide, readPinnedGuide, readViaRule, removeGroundGuide, requireCommandGroups } from './pcb.ts';
 
 const windowId = 'ez-ground-vias';
-const requestTopic = 'ez-ground-vias.v4_1.request';
-const replyTopic = 'ez-ground-vias.v4_1.reply';
-const eventTopic = 'ez-ground-vias.v4_1.event';
-const pickerId = 'ez-ground-vias-v4-1-pick';
-const deleteListenerId = 'ez-ground-vias-v4-1-delete';
+const requestTopic = 'ez-ground-vias.v5.request';
+const replyTopic = 'ez-ground-vias.v5.reply';
+const eventTopic = 'ez-ground-vias.v5.event';
+const pickerId = 'ez-ground-vias-v5-pick';
+const deleteListenerId = 'ez-ground-vias-v5-delete';
 let opening = false;
 let panel: { boardId: string; resume: () => Promise<void>; dispose: () => void; busy: () => boolean } | undefined;
 
@@ -37,6 +37,7 @@ type PanelRequest = { id: number; action: 'ready' }
 	| { id: number; action: 'pick' }
 	| { id: number; action: 'preview'; settings: ViaSettings }
 	| { id: number; action: 'apply'; token: number }
+	| { id: number; action: 'removeGuide' }
 	| { id: number; action: 'locate'; point: Point };
 
 function errorMessage(error: unknown): string {
@@ -88,6 +89,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	let picking = false;
 	let pickSequence = 0;
 	let updatingGuide = false;
+	let removingGuide = false;
 	let startingMode = false;
 	let watchingDeletes = false;
 	let disposed = false;
@@ -112,12 +114,12 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		eda.sys_Message.showToastMessage(message, type, 7, undefined, undefined, undefined, 'ez-vias-canvas-picking');
 	}
 
-	function forgetGuide(previous: GroundGuide | undefined) {
+	function forgetGuide(previous: GroundGuide | undefined, message = new InvalidGroundGuideError().message) {
 		if (disposed || !previous || guide !== previous) {
 			return;
 		}
 		guide = undefined;
-		guideMessage = new InvalidGroundGuideError().message;
+		guideMessage = message;
 		session.invalidate();
 		if (picking) {
 			stopPicking();
@@ -286,6 +288,9 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	async function handleRequest(request: PanelRequest) {
 		const previous = guide;
 		try {
+			if (removingGuide) {
+				throw new Error('正在移除导引铜线，请稍候。');
+			}
 			let value;
 			switch (request.action) {
 				case 'ready':
@@ -297,6 +302,24 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 					break;
 				case 'apply':
 					value = await session.apply(request.token);
+					break;
+				case 'removeGuide':
+					if (!previous) {
+						throw new Error('请先拾取要移除的导引铜线。');
+					}
+					if (startingMode || picking || updatingGuide || session.isApplying()) {
+						throw new Error('请先结束当前操作。');
+					}
+					removingGuide = true;
+					session.invalidate();
+					try {
+						const count = await removeGroundGuide(boardId, previous);
+						value = `已移除 ${count} 段导引铜线。在 PCB 画布按一次 Ctrl+Z 可恢复铜线。`;
+						forgetGuide(previous, value);
+					}
+					finally {
+						removingGuide = false;
+					}
 					break;
 				case 'pick':
 					if (startingMode || picking) {
@@ -331,8 +354,8 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	try {
 		eda.pcb_Event.addPrimitiveEventListener(deleteListenerId, 'all', async (event, items) => {
 			const previous = guide;
-			if (event === 'delete' && previous && Array.isArray(items) && items.some(item => previous.ids.includes(item.primitiveId))) {
-				if ((await currentPcbPage().catch(() => undefined))?.id === boardId) {
+			if (!removingGuide && event === 'delete' && previous && Array.isArray(items) && items.some(item => previous.ids.includes(item.primitiveId))) {
+				if ((await currentPcbPage().catch(() => undefined))?.id === boardId && !removingGuide) {
 					forgetGuide(previous);
 				}
 			}
@@ -343,7 +366,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		// Revalidate the pinned IDs during preview and on return to the panel.
 	}
 
-	const isBusy = () => startingMode || updatingGuide || session.isApplying();
+	const isBusy = () => startingMode || updatingGuide || removingGuide || session.isApplying();
 	panel = {
 		boardId,
 		dispose,

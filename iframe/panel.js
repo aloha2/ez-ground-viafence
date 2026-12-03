@@ -3,6 +3,7 @@
 const form = document.querySelector('#settings');
 const pickButton = document.querySelector('#pick');
 const applyButton = document.querySelector('#apply');
+const removeGuideButton = document.querySelector('#remove-guide');
 const widthInput = document.querySelector('#width');
 const unitSelect = document.querySelector('#unit');
 const drawing = document.querySelector('#preview');
@@ -13,9 +14,9 @@ const guideNote = document.querySelector('#guide-note');
 const ruleSource = document.querySelector('#rule-source');
 const widthWarning = document.querySelector('#width-warning');
 const fields = Object.fromEntries(['hole', 'diameter', 'pitch', 'clearance'].map(key => [key, document.getElementById(key)]));
-const requestTopic = 'ez-ground-vias.v4_1.request';
-const replyTopic = 'ez-ground-vias.v4_1.reply';
-const eventTopic = 'ez-ground-vias.v4_1.event';
+const requestTopic = 'ez-ground-vias.v5.request';
+const replyTopic = 'ez-ground-vias.v5.reply';
+const eventTopic = 'ez-ground-vias.v5.event';
 const bus = typeof eda === 'undefined' ? undefined : eda.sys_MessageBus;
 const pending = new Map();
 const mmPerMil = 0.0254;
@@ -47,6 +48,7 @@ function syncControls() {
 	pickButton.disabled = locked;
 	unitSelect.disabled = locked;
 	widthInput.disabled = locked || !guide;
+	removeGuideButton.disabled = locked || !guide;
 	applyButton.disabled = locked || !validPreview || !preview || (!preview.plan.placements.length && !preview.widthChanged);
 	applyButton.textContent = preview?.plan.removals.length ? '重新布孔' : '应用';
 	for (const input of Object.values(fields)) {
@@ -268,6 +270,18 @@ function clearPreview() {
 	drawPreview();
 }
 
+function clearGuide(message) {
+	guide = undefined;
+	widthOverride = undefined;
+	choosingOnCanvas = false;
+	clearPreview();
+	renderInputs();
+	renderGuide();
+	drawDimensions();
+	syncControls();
+	notify(message);
+}
+
 function showState(state) {
 	formReady = true;
 	choosingOnCanvas = false;
@@ -474,6 +488,33 @@ async function apply() {
 	}
 }
 
+async function removeGuide() {
+	if (actionBusy || choosingOnCanvas || !guide) {
+		return;
+	}
+	actionBusy = true;
+	previewInFlight = 0;
+	invalidatePreview();
+	syncControls();
+	notify('正在移除导引铜线…');
+	try {
+		const message = await request('removeGuide');
+		if (guide) {
+			clearGuide(message);
+		}
+	}
+	catch (error) {
+		if (guide) {
+			schedulePreview();
+		}
+		notify(error.message, true);
+	}
+	finally {
+		actionBusy = false;
+		syncControls();
+	}
+}
+
 if (bus) {
 	const replies = bus.subscribe(replyTopic, (message) => {
 		const task = pending.get(message.id);
@@ -494,15 +535,7 @@ if (bus) {
 			showState(event.state);
 		}
 		else if (event.action === 'guideRemoved') {
-			guide = undefined;
-			widthOverride = undefined;
-			choosingOnCanvas = false;
-			clearPreview();
-			renderInputs();
-			renderGuide();
-			drawDimensions();
-			syncControls();
-			notify(event.message);
+			clearGuide(event.message);
 		}
 		else if (event.action === 'resume') {
 			choosingOnCanvas = false;
@@ -566,6 +599,7 @@ unitSelect.addEventListener('change', () => {
 });
 pickButton.addEventListener('click', pickGuide);
 applyButton.addEventListener('click', apply);
+removeGuideButton.addEventListener('click', removeGuide);
 
 drawing.addEventListener('click', (event) => {
 	let target;

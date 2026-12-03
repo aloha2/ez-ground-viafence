@@ -39,7 +39,7 @@ function fixture(ready) {
 		}
 		return elements.get(selector);
 	}
-	const reply = (request, value) => topics.get('ez-ground-vias.v4_1.reply')({ id: request.id, value });
+	const reply = (request, value) => topics.get('ez-ground-vias.v5.reply')({ id: request.id, value });
 	runInNewContext(code, {
 		document: {
 			querySelector: element,
@@ -78,7 +78,7 @@ function fixture(ready) {
 		requests,
 		reply,
 		element,
-		update: event => topics.get('ez-ground-vias.v4_1.event')(event),
+		update: event => topics.get('ez-ground-vias.v5.event')(event),
 		input(key, value) {
 			element(`#${key}`).value = String(value);
 			element(`#${key}`).valueAsNumber = value;
@@ -210,4 +210,31 @@ test('shows a nonblocking overhang warning and displays rounded rule diameters w
 	assert.equal(page.element('#width-warning').hidden, false);
 	assert.match(page.element('#width-warning').textContent, /1 颗/);
 	assert.equal(page.element('#apply').disabled, false);
+});
+
+test('copper removal is a separate action after holes have been placed', async () => {
+	const page = fixture({ path, rule, net: 'GND', layer: 1 });
+	await settle();
+	page.tickPreview();
+	const preview = page.requests.at(-1);
+	page.reply(preview, previewResult(preview, 1));
+	await settle();
+	page.element('#apply').events.get('click')();
+	const apply = page.requests.at(-1);
+	assert.equal(apply.action, 'apply');
+	page.reply(apply, { status: 'applied', count: 1, removed: 0, widthChanged: false });
+	await settle();
+	assert.match(page.element('#selection').textContent, /^GND/);
+	assert.equal(page.requests.at(-1), apply);
+	const remove = page.element('#remove-guide');
+	assert.equal(remove.disabled, false);
+	remove.events.get('click')();
+	const request = page.requests.at(-1);
+	assert.equal(request.action, 'removeGuide');
+	assert.equal(remove.disabled, true);
+	page.reply(request, '已移除 1 段导引铜线。');
+	await settle();
+	assert.equal(page.element('#selection').textContent, '未选地线');
+	assert.equal(remove.disabled, true);
+	assert.equal(page.element('#pick').disabled, false);
 });

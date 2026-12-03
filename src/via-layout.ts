@@ -89,6 +89,8 @@ export function planVias(path: Path, settings: ViaSettings, constraints: LayoutC
 	}
 	const { diameter, pitch, clearance } = settings;
 	const radius = diameter / 2;
+	const minimumNewViaDistance = diameter + clearance;
+	const roundingTolerance = 1e-9;
 	const placements: Array<ViaPosition> = [];
 	const skipped: Array<SkippedVia> = [];
 	const removals: ViaPlan['removals'] = [];
@@ -108,10 +110,10 @@ export function planVias(path: Path, settings: ViaSettings, constraints: LayoutC
 	}
 
 	function blocked(point: Point): string | undefined {
-		if (placements.some(other => distance(point, other) < diameter - coordinateTolerance)) {
+		if (placements.some(other => distance(point, other) + roundingTolerance < minimumNewViaDistance)) {
 			return '候选孔间距太小';
 		}
-		if (remaining.some(via => distance(point, via) < radius + via.diameter / 2 + (via.sameNet ? 0 : clearance) - coordinateTolerance)) {
+		if (remaining.some(via => distance(point, via) + roundingTolerance < radius + via.diameter / 2 + clearance)) {
 			return '已有过孔';
 		}
 		return constraints.obstacles.find(obstacle => distanceToSegment(point, obstacle.start, obstacle.end) < radius + obstacle.radius + clearance - coordinateTolerance)?.reason;

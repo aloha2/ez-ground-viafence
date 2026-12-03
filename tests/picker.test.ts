@@ -21,6 +21,8 @@ test('uses the installed extension event contract and picks from a Chinese PCB w
 	const published: Array<Message> = [];
 	let frameExists = false;
 	let available = true;
+	let deletionFails = true;
+	const deletionCalls: Array<string> = [];
 	let selected: Array<typeof line> = [];
 	let receive: (value: object) => void = () => {};
 	let mouseEvent: ((type: string, items: Array<object>) => Promise<void>) | undefined;
@@ -42,7 +44,21 @@ test('uses the installed extension event contract and picks from a Chinese PCB w
 				},
 				getAllSelectedPrimitives: async () => selected,
 			},
-			pcb_Document: { beginCommandGroup() {}, commitCommandGroup() {}, rollbackCommandGroup() {} },
+			pcb_Document: {
+				beginCommandGroup: async () => {
+					deletionCalls.push('begin');
+					return { groupId: 'removal-group' };
+				},
+				commitCommandGroup: async () => {
+					deletionCalls.push('commit');
+					return true;
+				},
+				rollbackCommandGroup: async () => {
+					available = true;
+					deletionCalls.push('rollback');
+					return true;
+				},
+			},
 			pcb_Event: {
 				addMouseEventListener: (_id: string, type: string, fn: typeof mouseEvent) => {
 					assert.equal(type, 'all');
@@ -54,7 +70,17 @@ test('uses the installed extension event contract and picks from a Chinese PCB w
 				removeEventListener: () => { mouseEvent = undefined; },
 				isEventListenerAlreadyExist: () => Boolean(mouseEvent),
 			},
-			pcb_PrimitiveLine: { get: async (id: string | Array<string>) => Array.isArray(id) ? [line] : line, getAll: async () => available ? [line] : [] },
+			pcb_PrimitiveLine: {
+				get: async (id: string | Array<string>) => Array.isArray(id) ? [line] : line,
+				getAll: async () => available ? [line] : [],
+				delete: async (ids: Array<string>) => {
+					assert.deepEqual(ids, ['trace']);
+					deletionCalls.push('delete trace');
+					available = false;
+					await primitiveEvent?.('delete', [{ primitiveId: 'trace' }]);
+					return !deletionFails;
+				},
+			},
 			pcb_Net: { getAllNetsName: async () => ['GND', 'AGND'] },
 			pcb_Layer: {
 				getAllLayers: async () => ['Top Layer', 'Bottom Layer', '电源走线'].map((name, index) => ({
@@ -117,4 +143,22 @@ test('uses the installed extension event contract and picks from a Chinese PCB w
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(published.at(-2)?.action, 'guideRemoved');
 	assert.match(published.at(-1)?.error ?? '', /原导引已删除/);
+
+	available = true;
+	receive({ id: 4, action: 'pick' });
+	await new Promise(resolve => setImmediate(resolve));
+	selected = [line];
+	await pickGroundTrack();
+	assert.equal(published.at(-1)?.state?.net, 'AGND');
+	receive({ id: 5, action: 'removeGuide' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(deletionCalls, ['begin', 'delete trace', 'rollback']);
+	assert.match(published.at(-1)?.error ?? '', /未能移除/);
+	assert.equal(available, true);
+	deletionFails = false;
+	receive({ id: 6, action: 'removeGuide' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(deletionCalls, ['begin', 'delete trace', 'rollback', 'begin', 'delete trace', 'commit']);
+	assert.equal(published.at(-2)?.action, 'guideRemoved');
+	assert.equal(available, false);
 });

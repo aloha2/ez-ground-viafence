@@ -18,11 +18,15 @@ test('places eight vias along a 4 by 3 mm L and anchors the corner and ends', ()
 	assert.equal(result.largestGap, 1);
 });
 
-test('keeps the two corners of a short chamfer from becoming crowded', () => {
-	const result = planVias(path([[0, 0], [2, 0], [2.2, 0.2], [2.2, 2]]), settings, { vias: [], obstacles: [] });
-	assert.ok(result.placements.some(p => Math.abs(p.x - 2) < 0.01 && Math.abs(p.y) < 0.01));
+test('applies the entered edge clearance to distinct anchors around short chamfers', () => {
+	const mil = 0.0254;
+	const track = path([[0, 0], [200, 0], [215, 15], [215, 35], [300, 120]].map(([x, y]) => [x * mil, y * mil]));
+	const result = planVias(track, { hole: 12 * mil, diameter: 20 * mil, pitch: 100 * mil, clearance: 50 * mil }, { vias: [], obstacles: [] });
+	const atChamfer = result.placements.filter(point => point.along >= 200 * mil - 1e-9 && point.along <= 242 * mil);
+	assert.equal(atChamfer.length, 1);
+	assert.ok(result.skipped.some(point => point.reason === '候选孔间距太小'));
 	for (const p of result.placements) {
-		assert.ok(result.placements.every(other => p === other || Math.hypot(p.x - other.x, p.y - other.y) >= 0.6 - 0.0001));
+		assert.ok(result.placements.every(other => p === other || Math.hypot(p.x - other.x, p.y - other.y) >= 70 * mil - 1e-9));
 	}
 });
 
@@ -32,7 +36,7 @@ test('uses the closing seam once and compares close U-shaped legs in two dimensi
 	assert.equal(loop.placements.filter(p => p.x === 0 && p.y === 0).length, 1);
 	const narrow = planVias(path([[0, 0], [3, 0], [3, 0.5], [0, 0.5]]), settings, { vias: [], obstacles: [] });
 	assert.ok(narrow.skipped.length > 0);
-	assert.ok(narrow.placements.every(p => narrow.placements.every(q => p === q || Math.hypot(p.x - q.x, p.y - q.y) >= settings.diameter - 0.0001)));
+	assert.ok(narrow.placements.every(p => narrow.placements.every(q => p === q || Math.hypot(p.x - q.x, p.y - q.y) >= settings.diameter + settings.clearance - 0.0001)));
 });
 
 test('replaces every eligible on-path via regardless of size and leaves out-of-scope vias as obstacles', () => {
@@ -60,6 +64,16 @@ test('centers wider vias on a narrow trace and only warns about the overhang', (
 	assert.deepEqual(tooWide.removals.map(p => p.id), ['keep']);
 	assert.equal(tooWide.overhangCount, 3);
 	assert.equal(tooWide.skipped.length, 0);
+});
+
+test('honors edge clearance against a retained same-net via off the guide', () => {
+	const track = path([[0, 0], [4, 0]]);
+	const vias = [{ id: 'off-guide', x: 2, y: 0.7, diameter: 0.6, hole: 0.3, sameNet: true, replaceable: true }];
+	const constraints = { vias, obstacles: [] };
+	assert.ok(planVias(track, { ...settings, clearance: 0 }, constraints).placements.some(point => point.x === 2));
+	const result = planVias(track, settings, constraints);
+	assert.equal(result.removals.length, 0);
+	assert.ok(result.skipped.some(point => point.x === 2 && point.reason === '已有过孔'));
 });
 
 test('still checks the full via diameter against nearby copper on a narrow trace', () => {

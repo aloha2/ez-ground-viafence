@@ -293,6 +293,46 @@ export async function readPinnedGuide(boardId: string, guide: GroundGuide): Prom
 	}
 }
 
+export async function removeGroundGuide(boardId: string, guide: GroundGuide): Promise<number> {
+	const live = await readPinnedGuide(boardId, guide);
+	const layer = (await eda.pcb_Layer.getAllLayers()).find(layer => layer.id === live.layer);
+	if (live.widthLocked || layer?.locked) {
+		throw new Error('导引铜线或所在铜层已锁定，请解锁后再移除。');
+	}
+	await assertPcb(boardId);
+	const { groupId } = await eda.pcb_Document.beginCommandGroup('EZ包地线：移除导引铜线');
+	if (!groupId) {
+		throw new Error('EDA 未返回命令组。');
+	}
+	try {
+		await assertPcb(boardId);
+		if (!await eda.pcb_PrimitiveLine.delete(live.ids)) {
+			throw new Error('EDA 未能移除导引铜线。');
+		}
+		const remaining = await eda.pcb_PrimitiveLine.getAll(live.net, live.layer);
+		const ids = new Set(live.ids);
+		if (remaining.some(line => ids.has(line.getState_PrimitiveId()))) {
+			throw new Error('EDA 未能移除全部导引铜线。');
+		}
+		await assertPcb(boardId);
+		if (!await eda.pcb_Document.commitCommandGroup(groupId)) {
+			throw new Error('EDA 未能提交导引铜线移除操作。');
+		}
+		return live.ids.length;
+	}
+	catch (cause) {
+		try {
+			if (!await eda.pcb_Document.rollbackCommandGroup(groupId)) {
+				throw new Error('EDA 返回失败。');
+			}
+		}
+		catch (error) {
+			throw new AggregateError([cause, error], '移除操作回滚失败，请在原 PCB 检查导引铜线。');
+		}
+		throw cause;
+	}
+}
+
 async function readSelectionObstacles(boardId: string, settings: ViaSettings, { path, net, layer, source, ids, widthLocked }: GroundGuide): Promise<BoardSelection> {
 	const constraints = await readObstacles(path.segments, net, settings);
 	await assertPcb(boardId);
