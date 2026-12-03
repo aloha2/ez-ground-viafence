@@ -2,11 +2,11 @@
 	"name": "ez-ground-via-fence",
 	"uuid": "05fa1ba7c3ae43cdafefe079a80ad130",
 	"displayName": "EZ包地线",
-	"description": "绘制或拾取地线，沿路径生成接地过孔，支持仅打过孔和重新布孔。",
-	"version": "1.0.1",
+	"description": "拾取 PCB 铜线，按导线网络沿线生成过孔。",
+	"version": "1.4.1",
 	"publisher": "underdo9_王乔岳",
 	"engines": {
-		"eda": "^3.2.0"
+		"eda": "^4.1.93"
 	},
 	"license": "Apache-2.0",
 	"repository": {
@@ -55,8 +55,13 @@
 		"pcb": [
 			{
 				"id": "menuId3",
-				"title": "Ext Menu",
+				"title": "EZ包地线",
 				"menuItems": [
+					{
+						"id": "PickGroundTrack",
+						"title": "沿地线布孔",
+						"registerFn": "pickGroundTrack"
+					},
 					{
 						"id": "About",
 						"title": "About...",

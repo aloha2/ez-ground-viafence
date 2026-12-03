@@ -1,6 +1,10 @@
 # ez-ground-viafence
 
-**EZ包地线**是面向嘉立创 EDA 专业版的包地扩展。当前工程包含扩展骨架和实板验证探针。
+**EZ包地线**是面向嘉立创 EDA 专业版的包地扩展。它沿选中的 PCB 铜线生成同网过孔，并在写入 PCB 前预览孔位和避让结果。
+
+从 [GitHub Releases](https://github.com/aloha2/ez-ground-viafence/releases/latest) 下载 `.eext`，在嘉立创 EDA 专业版中通过「高级 → 扩展管理器 → 导入」安装。打开 PCB，选择「EZ包地线 → 沿地线布孔」，拾取已有铜线后即可设置线宽、过孔内外径、孔中心距和过孔避让间距。
+
+「重新布孔」整批替换导引中心线上同网络、未锁定的普通通孔。改线宽和换孔可一次撤销。铜环宽于导引线时会显示提示，孔位仍沿中心线计算。
 
 - [功能需求与执行计划](docs/superpowers/plans/2026-12-03-ez-ground-via-fence.md)
 - [任务 0 实测记录](docs/superpowers/plans/2026-12-03-ez-task-0-validation.md)

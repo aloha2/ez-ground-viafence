@@ -1,11 +1,48 @@
 <!doctype html>
 <html lang="zh-Hans">
 	<head>
-		<title>Inner Frame</title>
+		<title>沿地线布孔</title>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<link rel="stylesheet" href="/iframe/style.css" />
+		<script defer src="/iframe/panel.js"></script>
 	</head>
 	<body>
-		<p>这是一个示例 IFrame 页面</p>
+		<main>
+			<header>
+				<div>导引 <strong id="selection">正在读取 PCB</strong></div>
+				<span id="length"></span>
+			</header>
+			<div id="guide-actions">
+				<button id="pick" type="button" disabled>拾取已有地线</button>
+				<label class="unit">单位 <select id="unit" disabled><option value="mil">mil</option><option value="mm">mm</option></select></label>
+			</div>
+			<p class="context" id="guide-note" hidden></p>
+			<form id="settings">
+				<fieldset>
+					<label title="留空时保留所选导引的现有线宽">导引线宽 <span class="unit-mark">mil</span><input id="width" type="number" step="any" placeholder="保持现有" disabled /></label>
+					<label>内径 <span class="unit-mark">mil</span><input id="hole" type="number" step="any" required disabled /></label>
+					<label>外径 <span class="unit-mark">mil</span><input id="diameter" type="number" step="any" required disabled /></label>
+					<label>孔中心距 <span class="unit-mark">mil</span><input id="pitch" type="number" step="any" required disabled /></label>
+					<label title="过孔外缘与异网铜线、焊盘及已有过孔之间的边到边距离">过孔避让间距 <span class="unit-mark">mil</span><input id="clearance" type="number" step="any" required disabled /></label>
+				</fieldset>
+			</form>
+			<p class="context" id="rule-source"></p>
+			<canvas id="dimensions" aria-label="过孔内径、外径、孔中心距和铜边余量示意图"></canvas>
+			<p id="width-warning" class="width-warning" role="status" hidden></p>
+			<section class="preview" aria-label="孔位预览">
+				<div class="preview-bar">
+					<strong>孔位预览</strong>
+					<span class="legend"><span id="new-count">新孔 0</span><span id="remove-count" title="当前导引中心线上同网络、未锁定的普通通孔">移除旧孔 0</span><span id="skip-count">跳过 0</span></span>
+				</div>
+				<canvas id="preview" aria-label="按实际比例绘制的铜线与候选孔位，点击标记定位到 PCB"></canvas>
+				<p class="hint" id="spacing">在比例图中点选孔位可定位到 PCB。</p>
+			</section>
+			<div id="issues" aria-label="跳过的孔位" hidden></div>
+			<p id="status" role="status" aria-live="polite">正在读取 PCB…</p>
+			<footer>
+				<button id="apply" type="button" disabled>应用</button>
+			</footer>
+		</main>
 	</body>
 </html>
