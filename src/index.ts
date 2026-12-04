@@ -31,9 +31,11 @@ const eventTopic = 'ez-ground-vias.v5_5.event';
 const pickerId = 'ez-ground-vias-v5-3-pick';
 const deleteListenerId = 'ez-ground-vias-v5-3-delete';
 let opening = false;
-let panel: { boardId: string; resume: () => Promise<void>; dispose: () => void; busy: () => boolean } | undefined;
+let preferenceWrite = Promise.resolve();
+let panel: { boardId: string; projectId?: string; resume: () => Promise<void>; dispose: () => void; busy: () => boolean } | undefined;
 
 type PanelRequest = { id: number; action: 'ready' }
+	| { id: number; action: 'savePreferences'; projectId: string; preferences: Record<string, number | string> }
 	| { id: number; action: 'pick' }
 	| { id: number; action: 'cancelPick' }
 	| { id: number; action: 'useSelection'; selectionId: number }
@@ -57,7 +59,8 @@ export async function pickGroundTrack(): Promise<void> {
 	opening = true;
 	try {
 		const page = await currentPcbPage();
-		if (panel?.boardId === page.id && await eda.sys_IFrame.isIFrameAlreadyExist(windowId)) {
+		page.projectId ??= (await eda.dmt_Project?.getCurrentProjectInfo?.().catch(() => undefined))?.uuid;
+		if (panel?.boardId === page.id && panel.projectId === page.projectId && await eda.sys_IFrame.isIFrameAlreadyExist(windowId)) {
 			if (!panel.busy()) {
 				await panel.resume();
 			}
@@ -83,6 +86,7 @@ export async function pickGroundTrack(): Promise<void> {
 
 async function openGroundPanel(page: PcbPage): Promise<void> {
 	const boardId = page.id;
+	const preferenceKey = page.projectId && `panel-settings.v1.${page.projectId}`;
 	let guide: GroundGuide | undefined;
 	let guideMessage = '';
 	let picking = false;
@@ -256,14 +260,30 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	async function handleRequest(request: PanelRequest) {
 		const previous = guide;
 		try {
+			if (request.action === 'savePreferences') {
+				if (!preferenceKey || request.projectId !== page.projectId)
+					throw new Error('工程已切换。');
+				const write = preferenceWrite.then(async () => {
+					if (!await eda.sys_Storage.setExtensionUserConfig(preferenceKey, request.preferences)) {
+						throw new Error('未能保存当前工程的布孔参数。');
+					}
+				});
+				preferenceWrite = write.catch(() => {});
+				await write;
+				bus.publish(replyTopic, { id: request.id, value: true });
+				return;
+			}
 			if (removing || updatingGuide || resolvingPick) {
 				throw new Error('正在处理导引铜线，请稍候。');
 			}
 			let value;
 			switch (request.action) {
 				case 'ready':
+					await preferenceWrite;
 					value = {
 						...await getPanelState(),
+						projectId: page.projectId,
+						preferences: preferenceKey ? await eda.sys_Storage.getExtensionUserConfig(preferenceKey) : undefined,
 						selectionId,
 						about: {
 							name: extensionConfig.displayName,
@@ -421,6 +441,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	}
 
 	panel = {
+		projectId: page.projectId,
 		boardId,
 		dispose,
 		busy: isBusy,

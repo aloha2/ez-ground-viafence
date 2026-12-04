@@ -27,6 +27,8 @@ const mmPerMil = 0.0254;
 const fallbackClearance = 20 * mmPerMil;
 let serial = 0;
 let unit = 'mil';
+let projectId;
+let preferences = {};
 let widthOverride;
 let layerOverride;
 let copperLayers = [];
@@ -326,6 +328,43 @@ function clearGuide(message) {
 	notify(message);
 }
 
+function remember(changes) {
+	if (!projectId)
+		return;
+	const next = { ...preferences, ...changes };
+	for (const key of Object.keys(next)) {
+		if (next[key] === undefined)
+			delete next[key];
+	}
+	if (Object.keys(changes).every(key => next[key] === preferences[key]))
+		return;
+	preferences = next;
+	void request('savePreferences', { projectId, preferences }).catch(error => notify(error.message, true));
+}
+
+function restorePreferences(state) {
+	projectId = state.projectId;
+	const stored = state.preferences ?? {};
+	if (stored.unit === 'mm' || stored.unit === 'mil') {
+		preferences.unit = unit = unitSelect.value = stored.unit;
+	}
+	if (Number.isFinite(stored.pitch) && stored.pitch > 0)
+		preferences.pitch = values.pitch = stored.pitch;
+	if (Number.isFinite(stored.clearance) && stored.clearance >= 0) {
+		preferences.clearance = values.clearance = stored.clearance;
+		customClearance = true;
+	}
+	if (Number.isFinite(stored.hole) && Number.isFinite(stored.diameter) && stored.hole > 0 && stored.diameter > stored.hole) {
+		preferences.hole = values.hole = stored.hole;
+		preferences.diameter = values.diameter = stored.diameter;
+		customDiameter = true;
+	}
+	if (Number.isFinite(stored.width) && stored.width > 0)
+		preferences.width = stored.width;
+	if (Number.isInteger(stored.layer))
+		preferences.layer = stored.layer;
+}
+
 function showState(state) {
 	formReady = true;
 	choosingOnCanvas = false;
@@ -334,6 +373,11 @@ function showState(state) {
 	widthOverride = undefined;
 	layerOverride = undefined;
 	copperLayers = state.layers ?? [];
+	if (guide && changesWidth(preferences.width))
+		widthOverride = preferences.width;
+	if (guide && preferences.layer !== guide.layer && copperLayers.some(layer => layer.id === preferences.layer && !layer.locked)) {
+		layerOverride = preferences.layer;
+	}
 	if (!customDiameter) {
 		values.hole = state.rule?.hole ?? Number.NaN;
 		values.diameter = state.rule?.diameter ?? Number.NaN;
@@ -341,6 +385,15 @@ function showState(state) {
 	if (!customClearance) {
 		values.clearance = state.clearanceDefault ?? fallbackClearance;
 	}
+	// Remember the displayed rule defaults as well as explicit edits.
+	const defaults = {};
+	if (!customDiameter && Number.isFinite(values.hole) && values.hole > 0 && values.diameter > values.hole) {
+		defaults.hole = values.hole;
+		defaults.diameter = values.diameter;
+	}
+	if (!customClearance)
+		defaults.clearance = values.clearance;
+	remember(defaults);
 	clearPreview();
 	renderInputs();
 	renderGuide();
@@ -731,6 +784,7 @@ if (bus) {
 		updates.cancel();
 	}, { once: true });
 	void request('ready').then((state) => {
+		restorePreferences(state);
 		if (state.about) {
 			const about = document.getElementById('about');
 			about.textContent = `v${state.about.version} · ${state.about.publisher}`;
@@ -752,6 +806,10 @@ form.addEventListener('input', (event) => {
 		const matchesBoard = shownWidth !== '' && value === Number(shownWidth);
 		const cleared = widthInput.value === '' && !widthInput.validity?.badInput;
 		widthOverride = matchesBoard || cleared ? undefined : (unit === 'mil' ? value * mmPerMil : value);
+		if (cleared)
+			remember({ width: undefined });
+		else if (Number.isFinite(value) && value > 0)
+			remember({ width: matchesBoard ? currentWidth() : widthOverride });
 		acceptSelectionIfReady();
 		schedulePreview();
 		return;
@@ -764,9 +822,17 @@ form.addEventListener('input', (event) => {
 	values[key] = unit === 'mil' ? displayed * mmPerMil : displayed;
 	if (key === 'hole' || key === 'diameter') {
 		customDiameter = true;
+		if (Number.isFinite(values.hole) && values.hole > 0 && Number.isFinite(values.diameter) && values.diameter > values.hole) {
+			remember({ hole: values.hole, diameter: values.diameter });
+		}
 	}
 	else if (key === 'clearance') {
 		customClearance = true;
+		if (Number.isFinite(values.clearance) && values.clearance >= 0)
+			remember({ clearance: values.clearance });
+	}
+	else if (Number.isFinite(values.pitch) && values.pitch > 0) {
+		remember({ pitch: values.pitch });
 	}
 	schedulePreview();
 });
@@ -784,6 +850,7 @@ widthInput.addEventListener('blur', () => {
 
 unitSelect.addEventListener('change', () => {
 	unit = unitSelect.value;
+	remember({ unit });
 	renderInputs();
 	renderGuide();
 	drawDimensions();
@@ -798,6 +865,7 @@ matchWidthButton.addEventListener('click', () => {
 	if (!matchWidthButton.disabled) {
 		widthOverride = changesWidth(values.diameter) ? values.diameter : undefined;
 		widthInput.value = displayValue(values.diameter);
+		remember({ width: values.diameter });
 		acceptSelectionIfReady();
 		schedulePreview();
 	}
@@ -805,6 +873,7 @@ matchWidthButton.addEventListener('click', () => {
 layerSelect.addEventListener('change', () => {
 	const layer = Number(layerSelect.value);
 	layerOverride = layer === guide.layer ? undefined : layer;
+	remember({ layer });
 	acceptSelectionIfReady();
 	schedulePreview();
 });

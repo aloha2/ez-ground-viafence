@@ -105,11 +105,11 @@ function previewResult(request, token) {
 }
 
 test('empty selection exposes picking and displays project sizing in mil', async () => {
-	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.2.0', publisher: 'aloha2' };
+	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.2.1', publisher: 'aloha2' };
 	const page = fixture({ rule, about });
 	await settle();
 	assert.equal(page.element('#about').hidden, false);
-	assert.equal(page.element('#about').textContent, 'v0.2.0 · aloha2');
+	assert.equal(page.element('#about').textContent, 'v0.2.1 · aloha2');
 	assert.equal(page.element('#about').title, about.name);
 	assert.equal(page.element('#pick').disabled, false);
 	assert.equal(page.element('#selection').textContent, '未选地线');
@@ -487,4 +487,41 @@ test('previews again on the current guide and shows one count per skipped reason
 	assert.equal(page.requests.at(-1).action, 'preview');
 	assert.equal(page.requests.at(-1).settings.pitch, 3.81);
 	assert.match(page.element('#selection').textContent, /GND/);
+});
+
+test('reopening restores valid unsubmitted settings and a fresh project uses its own rules', async () => {
+	const state = { projectId: 'alpha', path, net: 'GND', layer: 1, layers: [{ id: 1 }, { id: 2 }], rule, clearanceDefault: 0.1524 };
+	const first = fixture(state);
+	await settle();
+	first.input('pitch', 70);
+	first.input('hole', 10);
+	first.input('diameter', 18);
+	first.input('clearance', 0);
+	first.input('width', 20);
+	for (const [selector, value] of [['#trace-layer', '2'], ['#unit', 'mm']]) {
+		const control = first.element(selector);
+		control.value = value;
+		control.events.get('change')();
+	}
+	first.input('pitch', Number.NaN);
+	first.input('diameter', 0.1);
+	const saved = first.requests.filter(request => request.action === 'savePreferences').at(-1);
+	assert.equal(saved.projectId, 'alpha');
+	assert.equal(first.requests.some(request => request.action === 'apply'), false);
+	const reopened = fixture({ ...state, preferences: saved.preferences });
+	await settle();
+	reopened.tickPreview();
+	const settings = reopened.requests.at(-1).settings;
+	assert.equal(settings.pitch, 70 * 0.0254);
+	assert.equal(settings.hole, 10 * 0.0254);
+	assert.equal(settings.diameter, 18 * 0.0254);
+	assert.equal(settings.clearance, 0);
+	assert.equal(reopened.element('#width').value, '0.5');
+	assert.equal(reopened.element('#trace-layer').value, '2');
+	assert.equal(reopened.element('#unit').value, 'mm');
+	const fresh = fixture({ ...state, projectId: 'beta' });
+	await settle();
+	assert.equal(fresh.element('#pitch').value, '100.0');
+	assert.equal(fresh.element('#clearance').value, '6.0');
+	assert.equal(fresh.element('#diameter').value, '16.0');
 });

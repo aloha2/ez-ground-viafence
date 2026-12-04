@@ -16,6 +16,7 @@ export interface GroundGuide {
 }
 
 export interface PcbPage {
+	projectId?: string;
 	id: string;
 	tabId?: string;
 }
@@ -58,7 +59,7 @@ function isCopper(layer: number): layer is TPCB_LayersOfCopper {
 export async function currentPcbPage(): Promise<PcbPage> {
 	const document = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 	if (document?.documentType === EDMT_EditorDocumentType.PCB && document.uuid) {
-		return { id: document.uuid, tabId: document.tabId };
+		return { id: document.uuid, tabId: document.tabId, projectId: document.parentProjectUuid };
 	}
 	if (!document) {
 		const board = await eda.dmt_Pcb.getCurrentPcbInfo();

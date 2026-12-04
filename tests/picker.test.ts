@@ -46,6 +46,8 @@ async function exercisePicker(ambiguousOnOpen: boolean) {
 		value?: {
 			net?: string;
 			clearanceDefault?: number;
+			preferences?: { pitch: number };
+			projectId?: string;
 			selectionId?: number;
 			layers?: Array<{ id: number; name: string }>;
 			source?: string;
@@ -56,6 +58,9 @@ async function exercisePicker(ambiguousOnOpen: boolean) {
 	}
 	const published: Array<Message> = [];
 	let frameExists = false;
+	let projectUuid = 'project-a';
+	let boardUuid = 'board';
+	const preferences = new Map<string, object>();
 	let available = true;
 	let deletionFails = true;
 	let lines = [line];
@@ -85,7 +90,15 @@ async function exercisePicker(ambiguousOnOpen: boolean) {
 		EPCB_LayerStatus: { NOT_USED: 0 },
 		ESYS_ToastMessageType: { INFO: 'info', WARNING: 'warn' },
 		eda: {
-			dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: 'board', tabId: 'board@project', documentType: 3 }) },
+			dmt_SelectControl: { getCurrentDocumentInfo: async () => ({ uuid: boardUuid, parentProjectUuid: ambiguousOnOpen ? undefined : projectUuid, tabId: 'board@project', documentType: 3 }) },
+			dmt_Project: { getCurrentProjectInfo: async () => ({ uuid: projectUuid }) },
+			sys_Storage: {
+				getExtensionUserConfig: (key: string) => preferences.get(key),
+				setExtensionUserConfig: async (key: string, value: object) => {
+					preferences.set(key, value);
+					return true;
+				},
+			},
 			dmt_EditorControl: { activateDocument: async () => true },
 			pcb_Drc: {
 				getCurrentRuleConfiguration: async () => ({ config: { Spacing: { 'Safe Spacing': { board: {
@@ -497,6 +510,20 @@ async function exercisePicker(ambiguousOnOpen: boolean) {
 	assert.deepEqual(deletionCalls, ['begin', 'delete trace', 'rollback', 'begin', 'delete trace', 'commit']);
 	assert.equal(published.at(-2)?.action, 'guideRemoved');
 	assert.equal(available, false);
+	const edits = [1.5, 1.75].map((pitch, i) => send(600 + i, 'savePreferences', { projectId: projectUuid, preferences: { pitch } }));
+	await Promise.all(edits);
+	async function reopen(id: number) {
+		frameExists = false;
+		await pickGroundTrack();
+		return replyData(await send(id, 'ready'));
+	}
+	boardUuid = 'second-board';
+	assert.equal((await reopen(602))?.preferences?.pitch, 1.75);
+	projectUuid = 'project-b';
+	assert.equal((await reopen(603))?.preferences, undefined);
+	assert.match((await send(604, 'savePreferences', { projectId: 'project-a', preferences: { pitch: 9 } }))?.error ?? '', /工程已切换/);
+	projectUuid = 'project-a';
+	assert.equal((await reopen(605))?.preferences?.pitch, 1.75);
 }
 
 test('opens with a verified preselected wire and follows subsequent canvas picks', () => exercisePicker(false));

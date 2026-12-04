@@ -1,12 +1,10 @@
 ![EZ包地线扩展横幅](images/banner.jpg)
 
-<h1 align="center">EZ包地线 · 沿线布孔</h1>
-<p align="center">嘉立创 EDA 专业版扩展。选中一条已分配网络的铜线，即可沿它的中心线预览、布置或重铺同网过孔。</p>
-<p align="center">
-  <a href="https://github.com/aloha2/ez-ground-viafence/releases/latest"><strong>下载扩展</strong></a>
-  · <a href="#三步上手">三步上手</a>
-  · <a href="CHANGELOG.md">更新日志</a>
-</p>
+# EZ包地线 · 沿线布孔
+
+嘉立创 EDA 专业版扩展。选中一条已分配网络的铜线，即可沿它的中心线预览、布置或重铺同网过孔。
+
+[下载扩展](https://github.com/aloha2/ez-ground-viafence/releases/latest) · [三步上手](#三步上手) · [更新日志](CHANGELOG.md)
 
 ## 实操演示
 
@@ -39,7 +37,7 @@
 | 孔中心距 | 沿导线的目标孔距，默认 **100.0 mil**。 |
 | 过孔避让间距 | 过孔铜环与周围过孔、异网导线或焊盘之间的最小边到边净距。默认取 PCB 默认安全间距规则中「过孔」行的最大值，读取不到时使用 **20.0 mil**。 |
 
-单位默认使用 mil，可切换为 mm。
+新工程默认使用 mil，可切换为 mm。修改过的布孔参数、导线宽度、板层和单位会在本机按工程记住，同一工程下次打开面板即可继续使用，无需先应用布孔。
 
 ### 重铺、删孔与仅留过孔
 
