@@ -11,6 +11,30 @@ function record(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+export function resolveViaClearance(configuration: unknown): number | undefined {
+	const spacing = record(record(record(configuration)?.config)?.Spacing);
+	const safeSpacing = record(spacing?.['Safe Spacing']);
+	const rules = Object.values(safeSpacing ?? {}).map(record).filter(rule => rule !== undefined);
+	const rule = rules.find(rule => rule.isSetDefault === true) ?? (rules.length === 1 ? rules[0] : undefined);
+	const unit = rule?.unit;
+	const rows = rule?.row;
+	if ((unit !== 'mil' && unit !== 'mm') || !Array.isArray(rows)) {
+		return undefined;
+	}
+	const viaRow = rows.findIndex(label => typeof label === 'string' && ['via', '过孔', '過孔'].includes(label.trim().toLowerCase()));
+	if (viaRow < 0) {
+		return undefined;
+	}
+	const cells = Object.values(record(rule?.tables) ?? {}).flatMap((table) => {
+		const matrix = record(table)?.content;
+		const row = Array.isArray(matrix) ? matrix[viaRow] : undefined;
+		// The UI exposes the lower triangle of the spacing matrix.
+		return Array.isArray(row) ? row.slice(0, viaRow + 1) : [];
+	});
+	const values = cells.filter((cell): cell is number => typeof cell === 'number' && Number.isFinite(cell) && cell >= 0);
+	return values.length ? Math.max(...values) * (unit === 'mil' ? mmPerMil : 1) : undefined;
+}
+
 export function resolveViaRule(
 	configuration: unknown,
 	netRules: Array<unknown>,

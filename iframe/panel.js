@@ -24,14 +24,16 @@ const eventTopic = 'ez-ground-vias.v5_5.event';
 const bus = typeof eda === 'undefined' ? undefined : eda.sys_MessageBus;
 const pending = new Map();
 const mmPerMil = 0.0254;
+const fallbackClearance = 20 * mmPerMil;
 let serial = 0;
 let unit = 'mil';
 let widthOverride;
 let layerOverride;
 let copperLayers = [];
-const values = { hole: Number.NaN, diameter: Number.NaN, pitch: 100 * mmPerMil, clearance: 20 * mmPerMil };
+const values = { hole: Number.NaN, diameter: Number.NaN, pitch: 100 * mmPerMil, clearance: fallbackClearance };
 let guide;
 let customDiameter = false;
+let customClearance = false;
 let formReady = false;
 let choosingOnCanvas = false;
 let offeredSelection;
@@ -62,9 +64,9 @@ function syncControls() {
 	retryPreviewButton.hidden = !previewFailed || !guide || targetPending;
 	retryPreviewButton.disabled = locked;
 	unitSelect.disabled = locked;
-	widthInput.disabled = locked || !guide;
+	widthInput.disabled = locked || !guide || Boolean(selectionError);
 	matchWidthButton.disabled = widthInput.disabled || !Number.isFinite(values.diameter) || values.diameter <= 0;
-	layerSelect.disabled = locked || !guide || !copperLayers.some(layer => !layer.locked && layer.id !== guide.layer);
+	layerSelect.disabled = widthInput.disabled || !copperLayers.some(layer => !layer.locked && layer.id !== guide.layer);
 	removeGuideButton.disabled = locked || !guide || targetPending || Boolean(previewInFlight);
 	removeViasButton.disabled = removeGuideButton.disabled;
 	applyButton.disabled = locked || targetPending || !validPreview || !preview
@@ -186,7 +188,7 @@ function drawDimensions() {
 	const offset = right + 34;
 	ctx.fillText(`内径 ${measurement(current.hole)}`, offset, 36);
 	ctx.fillText(`外径 ${measurement(current.diameter)}`, offset, 55);
-	if (guide) {
+	if (guide && !selectionError) {
 		const segments = validPreview ? preview.path.segments : guide.path.segments;
 		const narrowest = widthOverride ?? Math.min(...segments.map(segment => segment.width));
 		const margin = (narrowest - current.diameter) / 2;
@@ -281,14 +283,14 @@ function renderLayerOptions() {
 function renderGuide() {
 	const selection = document.querySelector('#selection');
 	const length = document.querySelector('#length');
-	if (guide) {
+	if (guide && !selectionError) {
 		const { layer, path, net } = guide;
 		const segments = path.closed ? '闭环' : `${path.segments.length} 段`;
 		selection.textContent = [net, layerName(layer), segments].join(' · ');
 		length.textContent = `路径 ${measurement(path.length)}`;
 	}
 	else {
-		selection.textContent = '未选地线';
+		selection.textContent = guide && selectionError ? '当前选区不可用' : '未选地线';
 		length.textContent = '';
 	}
 	const note = selectionError || guide?.message || '';
@@ -304,7 +306,6 @@ function clearPreview() {
 	for (const [id, label] of [['new-count', '将放置'], ['remove-count', '将移除'], ['skip-count', '跳过']]) {
 		document.getElementById(id).textContent = `${label} —`;
 	}
-	document.querySelector('#spacing').textContent = '点击预览中的孔位可定位到 PCB。';
 	renderIssues([]);
 	drawPreview();
 }
@@ -329,7 +330,7 @@ function showState(state) {
 	formReady = true;
 	choosingOnCanvas = false;
 	guide = state.path ? state : undefined;
-	selectionError = state.path ? '' : state.message || '';
+	selectionError = !state.path ? state.message || '' : '';
 	widthOverride = undefined;
 	layerOverride = undefined;
 	copperLayers = state.layers ?? [];
@@ -337,18 +338,14 @@ function showState(state) {
 		values.hole = state.rule?.hole ?? Number.NaN;
 		values.diameter = state.rule?.diameter ?? Number.NaN;
 	}
+	if (!customClearance) {
+		values.clearance = state.clearanceDefault ?? fallbackClearance;
+	}
 	clearPreview();
 	renderInputs();
 	renderGuide();
 	renderLayerOptions();
 	schedulePreview();
-}
-
-function renderSpacing() {
-	const spacing = document.querySelector('#spacing');
-	if (preview) {
-		spacing.textContent = `最长未布孔段 ${measurement(preview.plan.largestGap)} · 点击标记定位到 PCB`;
-	}
 }
 
 function showPreview(value, message = '') {
@@ -375,7 +372,6 @@ function showPreview(value, message = '') {
 	document.querySelector('#new-count').textContent = `${value.viasUnchanged ? '现有孔' : '将放置'} ${plan.placements.length}`;
 	document.querySelector('#remove-count').textContent = `将移除 ${value.viasUnchanged ? 0 : plan.removals.length}`;
 	document.querySelector('#skip-count').textContent = `跳过 ${plan.skipped.length}`;
-	renderSpacing();
 	renderIssues(plan.skipped);
 	drawDimensions();
 	drawPreview();
@@ -472,6 +468,9 @@ async function pickGuide() {
 	}
 	const cancel = choosingOnCanvas;
 	actionBusy = true;
+	if (!cancel) {
+		choosingOnCanvas = true;
+	}
 	previewInFlight = 0;
 	offeredSelection = undefined;
 	selectionError = '';
@@ -480,16 +479,17 @@ async function pickGuide() {
 	syncControls();
 	try {
 		await request(cancel ? 'cancelPick' : 'pick');
-		choosingOnCanvas = !cancel;
-		if (choosingOnCanvas) {
-			notify('在画布上选择导线。');
-		}
-		else {
+		if (cancel) {
+			choosingOnCanvas = false;
 			schedulePreview();
+		}
+		else if (choosingOnCanvas) {
+			notify('在画布上单击一段铜线。');
 		}
 	}
 	catch (error) {
 		if (!cancel) {
+			choosingOnCanvas = false;
 			schedulePreview();
 		}
 		notify(error.message, true);
@@ -522,8 +522,13 @@ async function acceptSelection() {
 		}
 	}
 	catch (error) {
-		selectionError = error.message;
-		renderGuide();
+		if (offeredSelection === undefined && !selectionError) {
+			selectionError = error.message;
+			clearPreview();
+			renderGuide();
+			drawDimensions();
+			notify('');
+		}
 	}
 	finally {
 		actionBusy = false;
@@ -683,7 +688,16 @@ if (bus) {
 		}
 	});
 	const updates = bus.subscribe(eventTopic, (event) => {
-		if (event.action === 'selection') {
+		if (event.action === 'pickFinished') {
+			choosingOnCanvas = false;
+			if (event.state) {
+				showState(event.state);
+			}
+			else {
+				schedulePreview(event.message);
+			}
+		}
+		else if (event.action === 'selection') {
 			offeredSelection = event.selectionId;
 			selectionError = '';
 			renderGuide();
@@ -694,6 +708,11 @@ if (bus) {
 			const wasPending = offeredSelection !== undefined || Boolean(selectionError);
 			offeredSelection = undefined;
 			selectionError = event.error || '';
+			if (selectionError) {
+				clearPreview();
+				drawDimensions();
+				notify('');
+			}
 			renderGuide();
 			syncControls();
 			if (wasPending && !selectionError && !validPreview && !actionBusy && !choosingOnCanvas) {
@@ -746,6 +765,9 @@ form.addEventListener('input', (event) => {
 	if (key === 'hole' || key === 'diameter') {
 		customDiameter = true;
 	}
+	else if (key === 'clearance') {
+		customClearance = true;
+	}
 	schedulePreview();
 });
 form.addEventListener('submit', event => event.preventDefault());
@@ -764,7 +786,6 @@ unitSelect.addEventListener('change', () => {
 	unit = unitSelect.value;
 	renderInputs();
 	renderGuide();
-	renderSpacing();
 	drawDimensions();
 });
 pickButton.addEventListener('click', pickGuide);

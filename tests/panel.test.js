@@ -101,15 +101,15 @@ function fixture(ready) {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function previewResult(request, token) {
-	return { token, path, guidePath: path, net: 'GND', layer: 1, source: 'guide', viasUnchanged: false, settings: request.settings, plan: { placements: [{ x: 0, y: 0 }], skipped: [], removals: [], overhangCount: 0, largestGap: 2 } };
+	return { token, path, guidePath: path, net: 'GND', layer: 1, source: 'guide', viasUnchanged: false, settings: request.settings, plan: { placements: [{ x: 0, y: 0 }], skipped: [], removals: [], overhangCount: 0 } };
 }
 
 test('empty selection exposes picking and displays project sizing in mil', async () => {
-	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.1.0', publisher: 'aloha2' };
+	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.2.0', publisher: 'aloha2' };
 	const page = fixture({ rule, about });
 	await settle();
 	assert.equal(page.element('#about').hidden, false);
-	assert.equal(page.element('#about').textContent, 'v0.1.0 · aloha2');
+	assert.equal(page.element('#about').textContent, 'v0.2.0 · aloha2');
 	assert.equal(page.element('#about').title, about.name);
 	assert.equal(page.element('#pick').disabled, false);
 	assert.equal(page.element('#selection').textContent, '未选地线');
@@ -138,6 +138,19 @@ test('highlights selection errors and clears the highlight on a valid selection'
 	assert.equal(note.textContent, forkNote);
 	assert.equal(note.hidden, false);
 	assert.equal(note.attributes.has('data-attention'), false);
+});
+
+test('defaults clearance to the PCB rule and keeps a manual override when changing guides', async () => {
+	const page = fixture({ rule, clearanceDefault: 0.1524 });
+	await settle();
+	assert.equal(page.element('#clearance').value, '6.0');
+	page.input('clearance', 9.5);
+	page.update({ action: 'selection', selectionId: 2 });
+	page.reply(page.requests.at(-1), { path, rule, net: 'GND', layer: 1, clearanceDefault: 0.2032 });
+	await settle();
+	assert.equal(page.element('#clearance').value, '9.5');
+	page.tickPreview();
+	assert.ok(Math.abs(page.requests.at(-1).settings.clearance - 0.2413) < 1e-9);
 });
 
 test('unit changes preserve the preview and rapid edits only enable the newest result', async () => {
@@ -170,6 +183,39 @@ test('unit changes preserve the preview and rapid edits only enable the newest r
 	assert.equal(page.requests.at(-1).token, 2);
 });
 
+test('a mixed-network selection hides the old preview and clearing it restores the current guide', async () => {
+	const page = fixture({ path, rule, net: 'GND', layer: 1 });
+	await settle();
+	page.tickPreview();
+	const first = page.requests.at(-1);
+	page.reply(first, previewResult(first, 1));
+	await settle();
+	assert.equal(page.element('#new-count').textContent, '将放置 1');
+	page.input('pitch', 50);
+	page.tickPreview();
+	const stale = page.requests.at(-1);
+
+	page.update({ action: 'selectionCleared', error: '所选铜线包含多个网络，请选同一网络的导线。' });
+	assert.equal(page.element('#selection').textContent, '当前选区不可用');
+	assert.equal(page.element('#new-count').textContent, '将放置 —');
+	assert.equal(page.element('#apply').disabled, true);
+	assert.equal(page.element('#remove-vias').disabled, true);
+	page.reply(stale, previewResult(stale, 2));
+	await settle();
+	assert.equal(page.element('#new-count').textContent, '将放置 —');
+
+	page.update({ action: 'selectionCleared' });
+	page.tickPreview();
+	const fresh = page.requests.at(-1);
+	assert.notEqual(fresh, stale);
+	assert.equal(fresh.settings.pitch, 1.27);
+	page.reply(fresh, previewResult(fresh, 3));
+	await settle();
+	assert.match(page.element('#selection').textContent, /^GND/);
+	assert.equal(page.element('#guide-note').hidden, true);
+	assert.equal(page.element('#apply').disabled, false);
+});
+
 test('deleting the guide while a preview is pending clears it and lets a new guide preview immediately', async () => {
 	const state = { path, rule, net: 'GND', layer: 1 };
 	const page = fixture(state);
@@ -185,8 +231,7 @@ test('deleting the guide while a preview is pending clears it and lets a new gui
 	assert.equal(page.requests.at(-1).action, 'pick');
 	page.reply(page.requests.at(-1));
 	await settle();
-	page.update({ action: 'selection', selectionId: 7 });
-	page.reply(page.requests.at(-1), { ...state, net: 'AGND' });
+	page.update({ action: 'pickFinished', state: { ...state, net: 'AGND' } });
 	await settle();
 	page.tickPreview();
 	const latest = page.requests.at(-1);
@@ -199,6 +244,24 @@ test('deleting the guide while a preview is pending clears it and lets a new gui
 	assert.match(page.element('#selection').textContent, /^AGND/);
 	page.element('#apply').events.get('click')();
 	assert.equal(page.requests.at(-1).token, 2);
+});
+
+test('a missed click exits picking and refreshes the previous guide', async () => {
+	const page = fixture({ path, rule, net: 'GND', layer: 1 });
+	await settle();
+	const pick = page.element('#pick');
+	pick.events.get('click')();
+	const request = page.requests.at(-1);
+	page.update({ action: 'pickFinished', message: '未拾取到可用铜线。' });
+	page.reply(request);
+	await settle();
+	assert.equal(pick.attributes.has('data-picking'), false);
+	assert.match(page.element('#selection').textContent, /^GND/);
+	assert.match(page.element('#status').textContent, /未拾取到/);
+	page.tickPreview();
+	assert.equal(page.requests.at(-1).action, 'preview');
+	pick.events.get('click')();
+	assert.equal(page.requests.at(-1).action, 'pick');
 });
 
 test('previews editable line width and the old-via removal count before applying', async () => {

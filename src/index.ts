@@ -22,7 +22,7 @@ import type { ViaSettings } from './via-layout.ts';
 import type { ViaRule } from './via-rules.ts';
 import extensionConfig from '../extension.json' with { type: 'json' };
 import { createViaSession } from './commands.ts';
-import { assertPcb, currentPcbPage, InvalidGroundGuideError, locateOnPcb, pcbViaHost, readCanvasGuide, readCopperLayers, readPinnedGuide, readViaRule, recoverGroundGuide, removeAlongVias, removeGroundGuide, requireCommandGroups } from './pcb.ts';
+import { assertPcb, captureCanvasPoint, currentPcbPage, InvalidGroundGuideError, locateOnPcb, pcbViaHost, readCanvasGuide, readCopperLayers, readPinnedGuide, readViaDefaults, recoverGroundGuide, removeAlongVias, removeGroundGuide, requireCommandGroups } from './pcb.ts';
 
 const windowId = 'ez-ground-vias';
 const requestTopic = 'ez-ground-vias.v5_5.request';
@@ -86,8 +86,10 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	let guide: GroundGuide | undefined;
 	let guideMessage = '';
 	let picking = false;
+	let resolvingPick = false;
 	let selectionId = 0;
 	let offered: Awaited<ReturnType<typeof readCanvasGuide>>;
+	let selectionRejected = false;
 	let watchingSelection = false;
 	let ready = false;
 	let updatingGuide = false;
@@ -101,7 +103,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		}
 		return guide;
 	}));
-	const isBusy = () => updatingGuide || removing || session.isApplying();
+	const isBusy = () => resolvingPick || updatingGuide || removing || session.isApplying();
 
 	function forgetGuide(previous: GroundGuide | undefined, message = new InvalidGroundGuideError().message) {
 		if (disposed || !previous || guide !== previous) {
@@ -131,19 +133,20 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		}
 	}
 
-	async function getPanelState(): Promise<{
+	async function getPanelState(candidate?: GroundGuide): Promise<{
 		path?: GroundGuide['path'];
 		net?: string;
 		layer?: number;
 		source?: string;
 		layers: Awaited<ReturnType<typeof readCopperLayers>>;
 		rule?: ViaRule;
+		clearanceDefault?: number;
 		message: string;
 	}> {
 		const layers = await readCopperLayers(boardId);
-		const selected = guide;
-		const rule = await readViaRule(boardId, selected?.net ?? 'GND');
-		if (selected !== guide) {
+		const selected = candidate ?? guide;
+		const defaults = await readViaDefaults(boardId, selected?.net ?? 'GND');
+		if (!candidate && selected !== guide) {
 			return getPanelState();
 		}
 		return {
@@ -152,7 +155,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 			layer: selected?.layer,
 			source: selected?.source,
 			layers,
-			rule,
+			...defaults,
 			message: guideMessage,
 		};
 	}
@@ -166,15 +169,28 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	function clearOffer() {
 		selectionId++;
 		offered = undefined;
+		selectionRejected = false;
 	}
 
-	async function offerSelection(id: number, clicked: Array<string> = []) {
+	// The iframe can move focus off the PCB and trigger selection events while it opens.
+	try {
+		const picked = await readCanvasGuide(boardId);
+		if (picked) {
+			adoptPickedGuide(picked);
+		}
+	}
+	catch (error) {
+		selectionRejected = true;
+		guideMessage = errorMessage(error);
+	}
+
+	async function offerSelection(id: number, clicked?: Array<string>, point?: Promise<Point | undefined>) {
 		try {
-			const picked = await readCanvasGuide(boardId, clicked);
+			const picked = await readCanvasGuide(boardId, clicked, clicked ? 'click' : 'selection', point);
 			if (id !== selectionId || disposed || isBusy()) {
 				return;
 			}
-			if (picked && (picking || !guide || !picked.guide.ids.every(id => guide?.ids.includes(id)))) {
+			if (picked && (!guide || !picked.guide.ids.every(id => guide?.ids.includes(id)))) {
 				offered = picked;
 				bus.publish(eventTopic, { action: 'selection', selectionId: id });
 			}
@@ -184,8 +200,35 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		}
 		catch (error) {
 			if (id === selectionId && !disposed && !isBusy()) {
+				selectionRejected = true;
 				bus.publish(eventTopic, { action: 'selectionCleared', error: errorMessage(error) });
 			}
+		}
+	}
+
+	async function finishPick(ids: Array<string>, needsPointLookup: boolean, point?: Promise<Point | undefined>) {
+		resolvingPick = true;
+		try {
+			if ((await currentPcbPage().catch(() => undefined))?.id !== boardId || disposed) {
+				return;
+			}
+			picking = false;
+			clearOffer();
+			const picked = ids.length || needsPointLookup ? await readCanvasGuide(boardId, ids, needsPointLookup ? 'pickAtCursor' : 'pick', point) : undefined;
+			if (picked) {
+				const state = await getPanelState(picked.guide);
+				adoptPickedGuide(picked);
+				bus.publish(eventTopic, { action: 'pickFinished', state: { ...state, message: guideMessage } });
+			}
+			else {
+				bus.publish(eventTopic, { action: 'pickFinished', message: '未拾取到可用铜线。' });
+			}
+		}
+		catch (error) {
+			bus.publish(eventTopic, { action: 'pickFinished', message: errorMessage(error) });
+		}
+		finally {
+			resolvingPick = false;
 		}
 	}
 
@@ -213,23 +256,15 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 	async function handleRequest(request: PanelRequest) {
 		const previous = guide;
 		try {
-			if (removing || updatingGuide) {
+			if (removing || updatingGuide || resolvingPick) {
 				throw new Error('正在处理导引铜线，请稍候。');
 			}
 			let value;
 			switch (request.action) {
 				case 'ready':
-					try {
-						const picked = await readCanvasGuide(boardId);
-						if (picked) {
-							adoptPickedGuide(picked);
-						}
-					}
-					catch (error) {
-						guideMessage = errorMessage(error);
-					}
 					value = {
 						...await getPanelState(),
+						selectionId,
 						about: {
 							name: extensionConfig.displayName,
 							version: extensionConfig.version,
@@ -251,7 +286,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 					value = await session.preview(request.settings);
 					break;
 				case 'apply': {
-					if (offered || picking) {
+					if (offered || picking || selectionRejected) {
 						throw new Error('请先确认导线范围。');
 					}
 					clearOffer();
@@ -280,7 +315,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 					if (!previous) {
 						throw new Error('请先拾取要移除的导引铜线。');
 					}
-					if (offered || picking) {
+					if (offered || picking || selectionRejected) {
 						throw new Error('请先确认导线范围。');
 					}
 					removing = true;
@@ -296,7 +331,7 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 					}
 					break;
 				case 'removeVias':
-					if (!previous || offered || picking) {
+					if (!previous || offered || picking || selectionRejected) {
 						throw new Error('请先确认导线范围。');
 					}
 					removing = true;
@@ -347,6 +382,13 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 			if ((event !== 'selected' && event !== 'clearSelected') || !ready || disposed || isBusy()) {
 				return;
 			}
+			const hits = event === 'selected' && Array.isArray(items) ? items : [];
+			const ids = hits.filter(item => item.primitiveType === EPCB_PrimitiveType.LINE).map(item => item.primitiveId);
+			const point = event === 'selected' ? captureCanvasPoint() : undefined;
+			if (picking) {
+				await finishPick(ids, hits.length > 0, point);
+				return;
+			}
 			clearOffer();
 			const id = selectionId;
 			if ((await currentPcbPage().catch(() => undefined))?.id !== boardId || id !== selectionId || disposed || isBusy()) {
@@ -355,9 +397,8 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 			if (event === 'clearSelected') {
 				bus.publish(eventTopic, { action: 'selectionCleared' });
 			}
-			else if (event === 'selected') {
-				const ids = Array.isArray(items) ? items.filter(item => item.primitiveType === EPCB_PrimitiveType.LINE).map(item => item.primitiveId) : [];
-				await offerSelection(id, ids);
+			else {
+				await offerSelection(id, ids, point);
 			}
 		});
 		watchingSelection = eda.pcb_Event.isEventListenerAlreadyExist(pickerId);
@@ -384,10 +425,12 @@ async function openGroundPanel(page: PcbPage): Promise<void> {
 		dispose,
 		busy: isBusy,
 		resume: async () => {
+			if (!picking) {
+				clearOffer();
+				await offerSelection(selectionId);
+			}
 			await eda.sys_IFrame.showIFrame(windowId);
-			clearOffer();
-			await offerSelection(selectionId);
-			if (!offered) {
+			if (!picking && !offered) {
 				bus.publish(eventTopic, { action: 'resume' });
 			}
 		},

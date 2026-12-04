@@ -2,9 +2,9 @@ import type { BoardSelection, ViaHost } from './commands.ts';
 import type { Path, Point, Segment } from './path.ts';
 import type { ExistingVia, LayoutConstraints, Obstacle, ViaSettings } from './via-layout.ts';
 import type { ViaRule } from './via-rules.ts';
-import { coordinateTolerance, coversSegment, distance, orderPath, traceGuide } from './path.ts';
+import { coordinateTolerance, coversSegment, distance, distanceToSegment, orderPath, traceGuide } from './path.ts';
 import { partitionGuideVias } from './via-layout.ts';
-import { mmPerMil, resolveViaRule } from './via-rules.ts';
+import { mmPerMil, resolveViaClearance, resolveViaRule } from './via-rules.ts';
 
 export interface GroundGuide {
 	ids: Array<string>;
@@ -79,24 +79,59 @@ export async function assertPcb(id: string): Promise<void> {
 	}
 }
 
-function padObstacles(pad: IPCB_PrimitivePad, net: string): Array<Obstacle> {
+function padShapeRadius(shape: TPCB_PrimitivePadShape): number | undefined {
+	const [kind, width, height] = shape;
+	if (typeof width !== 'number' || typeof height !== 'number' || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+		return undefined;
+	}
+	if (kind === EPCB_PrimitivePadShapeType.REGULAR_POLYGON) {
+		return width * mmPerMil / 2;
+	}
+	const diameter = kind === EPCB_PrimitivePadShapeType.RECTANGLE ? Math.hypot(width, height) : Math.max(width, height);
+	return diameter * mmPerMil / 2;
+}
+
+function isPolygonError(error: unknown): boolean {
+	return /多边形|polygon/i.test(error instanceof Error ? error.message : String(error));
+}
+
+async function boundedObstacle(id: string, reason: string): Promise<Obstacle> {
+	const bounds = await eda.pcb_Primitive?.getPrimitivesBBox?.([id]).catch(() => undefined);
+	if (!bounds || ![bounds.minX, bounds.maxX, bounds.minY, bounds.maxY].every(Number.isFinite) || bounds.maxX <= bounds.minX || bounds.maxY <= bounds.minY) {
+		throw new Error('无法确认焊盘轮廓，已暂停布孔。');
+	}
+	const center = mmPoint((bounds.minX + bounds.maxX) / 2, (bounds.minY + bounds.maxY) / 2);
+	const boundRadius = Math.hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY) * mmPerMil / 2;
+	return { start: center, end: center, radius: boundRadius, pad: true, reason };
+}
+
+async function padObstacles(pad: IPCB_PrimitivePad, net: string): Promise<Array<Obstacle>> {
 	const position = mmPoint(pad.getState_X(), pad.getState_Y());
 	const result: Array<Obstacle> = [];
-	const shape = pad.getState_Pad();
 	const layer = pad.getState_Layer();
-	if (pad.getState_Net() !== net && shape && (isCopper(layer) || layer === EPCB_LayerId.MULTI)) {
-		const [kind, width, height] = shape;
-		if (typeof width === 'number' && typeof height === 'number') {
-			let diameter = width;
-			if (kind === EPCB_PrimitivePadShapeType.RECTANGLE) {
-				diameter = Math.hypot(width, height);
+	if (isCopper(layer) || layer === EPCB_LayerId.MULTI) {
+		const padNet = pad.getState_Net();
+		const reason = padNet === net ? '同网焊盘' : padNet ? '异网焊盘' : '无网焊盘';
+		let radii: Array<number | undefined>;
+		try {
+			const base = pad.getState_Pad();
+			const shapes = pad.getState_SpecialPad?.()?.map(([, , shape]) => shape) ?? [];
+			if (base) {
+				shapes.push(base);
 			}
-			else if (kind !== EPCB_PrimitivePadShapeType.REGULAR_POLYGON) {
-				diameter = Math.max(width, height);
-			}
-			if (diameter > 0) {
-				result.push({ start: position, end: position, radius: diameter * mmPerMil / 2, reason: '异网焊盘' });
-			}
+			radii = shapes.map(padShapeRadius);
+		}
+		catch (error) {
+			if (!isPolygonError(error))
+				throw error;
+			radii = [];
+		}
+		const radius = Math.max(0, ...radii.map(value => value ?? 0));
+		if (radius) {
+			result.push({ start: position, end: position, radius, pad: true, reason });
+		}
+		if (!radius || radii.includes(undefined)) {
+			result.push(await boundedObstacle(pad.getState_PrimitiveId(), reason));
 		}
 	}
 	const hole = pad.getState_Hole();
@@ -104,7 +139,7 @@ function padObstacles(pad: IPCB_PrimitivePad, net: string): Array<Obstacle> {
 		const diameter = Math.max(hole[1], hole[2] ?? 0);
 		const offset = Math.hypot(pad.getState_HoleOffsetX() ?? 0, pad.getState_HoleOffsetY() ?? 0);
 		if (diameter > 0) {
-			result.push({ start: position, end: position, radius: (diameter / 2 + offset) * mmPerMil, reason: '焊盘钻孔' });
+			result.push({ start: position, end: position, radius: (diameter / 2 + offset) * mmPerMil, pad: true, reason: '焊盘钻孔' });
 		}
 	}
 	return result;
@@ -141,6 +176,7 @@ function arcObstacles(arc: IPCB_PrimitiveArc): Array<Obstacle> {
 async function readObstacles(segments: Array<Segment>, net: string, settings: ViaSettings): Promise<LayoutConstraints> {
 	const points = segments.flatMap(segment => [segment.start, segment.end]);
 	const margin = settings.diameter / 2 + settings.clearance;
+	const obstacles: Array<Obstacle> = [];
 	const [nearby, allVias, independentPads] = await Promise.all([
 		eda.pcb_Document.getPrimitivesInRegion(
 			(Math.min(...points.map(p => p.x)) - margin) / mmPerMil,
@@ -148,12 +184,36 @@ async function readObstacles(segments: Array<Segment>, net: string, settings: Vi
 			(Math.max(...points.map(p => p.y)) + margin) / mmPerMil,
 			(Math.min(...points.map(p => p.y)) - margin) / mmPerMil,
 			false,
-		),
+		).catch(async (error: unknown) => {
+			if (!isPolygonError(error))
+				throw error;
+			// Some hosts decode unrelated polygons before returning region hits.
+			const [lines, arcs, components] = await Promise.all([
+				eda.pcb_PrimitiveLine.getAll(),
+				eda.pcb_PrimitiveArc.getAll(),
+				eda.pcb_PrimitiveComponent.getAll(),
+			]);
+			return [...lines, ...arcs, ...components] as Array<IPCB_Primitive>;
+		}),
 		eda.pcb_PrimitiveVia.getAll(),
-		eda.pcb_PrimitivePad.getAll(),
+		eda.pcb_PrimitivePad.getAll().catch(async (error: unknown) => {
+			if (!isPolygonError(error))
+				throw error;
+			const ids = await eda.pcb_PrimitivePad.getAllPrimitiveId();
+			const pads = await Promise.all(ids.map(async (id) => {
+				try {
+					return await eda.pcb_PrimitivePad.get(id);
+				}
+				catch (error) {
+					if (!isPolygonError(error))
+						throw error;
+					obstacles.push(await boundedObstacle(id, '焊盘'));
+				}
+			}));
+			return pads.filter(pad => pad !== undefined);
+		}),
 	]);
 	const pads = new Map(independentPads.map(pad => [pad.getState_PrimitiveId(), pad]));
-	const obstacles: Array<Obstacle> = [];
 	const componentIds: Array<string> = [];
 	for (const primitive of nearby) {
 		switch (primitive.getState_PrimitiveType()) {
@@ -181,13 +241,17 @@ async function readObstacles(segments: Array<Segment>, net: string, settings: Vi
 			}
 		}
 	}
-	const componentPads = await Promise.all([...new Set(componentIds)].map(id => eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id)));
+	const componentPads = await Promise.all([...new Set(componentIds)].map(id => eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(async (error: unknown) => {
+		if (!isPolygonError(error))
+			throw error;
+		obstacles.push(await boundedObstacle(id, '元件焊盘'));
+		return [];
+	})));
 	for (const pad of componentPads.flatMap(group => group ?? [])) {
 		pads.set(pad.getState_PrimitiveId(), pad);
 	}
-	for (const pad of pads.values()) {
-		obstacles.push(...padObstacles(pad, net));
-	}
+	const padConstraints = await Promise.all([...pads.values()].map(pad => padObstacles(pad, net)));
+	obstacles.push(...padConstraints.flat());
 	const vias = allVias.map(via => readVia(via, net));
 	return { vias, obstacles };
 }
@@ -227,24 +291,163 @@ function groundGuideFromLines(lines: Array<IPCB_PrimitiveLine>): GroundGuide {
 	return { ids: inputs.map(line => line.id), net, layer, path, widthLocked, source: JSON.stringify({ net, layer, inputs, widthLocked }) };
 }
 
-export async function readCanvasGuide(boardId: string, clicked: Array<string> = []): Promise<{ guide: GroundGuide; fork: boolean } | undefined> {
+function assignedCopperLines(lines: Array<IPCB_PrimitiveLine>): Array<IPCB_PrimitiveLine> {
+	return lines.filter(line => isCopper(line.getState_Layer()) && Boolean(line.getState_Net()));
+}
+
+export function captureCanvasPoint(): Promise<Point | undefined> {
+	return eda.pcb_SelectControl.getCurrentMousePosition?.().catch(() => undefined) ?? Promise.resolve(undefined);
+}
+
+async function readCursorAnchor(lines: Array<IPCB_PrimitiveLine>, position: Point | undefined, explicit: boolean): Promise<{ id?: string; description: string; missed?: boolean }> {
+	const hit = position && await eda.pcb_Document.getPrimitiveAtPoint?.(position.x, position.y).catch(() => undefined);
+	if (!position || !hit) {
+		return { description: '未读取到单击位置的图元', missed: true };
+	}
+	const type = hit.getState_PrimitiveType();
+	if (type === EPCB_PrimitiveType.LINE) {
+		const wire = hit as IPCB_PrimitiveLine;
+		const cursor = mmPoint(position.x, position.y);
+		const contains = (line: IPCB_PrimitiveLine) => {
+			const segment = lineSegment(line);
+			return distanceToSegment(cursor, segment.start, segment.end) <= segment.width / 2 + coordinateTolerance;
+		};
+		if (isCopper(wire.getState_Layer()) && wire.getState_Net() && contains(wire)) {
+			const id = wire.getState_PrimitiveId();
+			if (explicit || lines.some(line => line.getState_PrimitiveId() === id)) {
+				return { id, description: '' };
+			}
+			// A split/recreated line may have a new ID. Require the same net, layer and hit location.
+			const matches = lines.filter(line => line.getState_Net() === wire.getState_Net() && line.getState_Layer() === wire.getState_Layer() && contains(line));
+			if (matches.length === 1) {
+				return { id: matches[0].getState_PrimitiveId(), description: '' };
+			}
+		}
+		return { description: '请在目标导线上单击' };
+	}
+	if (type !== EPCB_PrimitiveType.PAD && type !== EPCB_PrimitiveType.COMPONENT_PAD) {
+		return { description: '光标下未命中导线或焊盘' };
+	}
+	const pad = hit as IPCB_PrimitivePad;
+	const contacts = type === EPCB_PrimitiveType.COMPONENT_PAD
+		? await (hit as IPCB_PrimitiveComponentPad).getConnectedPrimitives?.(false).catch(() => undefined)
+		: undefined;
+	const contactIds = new Set(contacts?.map(primitive => primitive.getState_PrimitiveId()));
+	const net = pad.getState_Net();
+	const layer = pad.getState_Layer();
+	const center = mmPoint(pad.getState_X(), pad.getState_Y());
+	const cursor = mmPoint(position.x, position.y);
+	const candidates = new Map(lines.map(line => [line.getState_PrimitiveId(), line]));
+	if (explicit) {
+		for (const contact of contacts ?? []) {
+			if (contact.getState_PrimitiveType() === EPCB_PrimitiveType.LINE) {
+				candidates.set(contact.getState_PrimitiveId(), contact as IPCB_PrimitiveLine);
+			}
+		}
+	}
+	const attached = [...candidates.values()].filter((line) => {
+		if (line.getState_Net() !== net || (layer !== EPCB_LayerId.MULTI && line.getState_Layer() !== layer)) {
+			return false;
+		}
+		const { start, end, width } = lineSegment(line);
+		return contactIds.has(line.getState_PrimitiveId())
+			|| Math.min(distanceToSegment(center, start, end), distanceToSegment(cursor, start, end)) <= width / 2 + coordinateTolerance;
+	});
+	const description = `命中 ${net || '无网络'} 焊盘，未确定唯一相连走线`;
+	const first = attached[0];
+	if (!first || attached.some(line => line.getState_Layer() !== first.getState_Layer())) {
+		return { description };
+	}
+	const id = first.getState_PrimitiveId();
+	if (attached.length > 1) {
+		const segments = attached.map(line => ({ id: line.getState_PrimitiveId(), ...lineSegment(line) }));
+		const { ids, fork } = traceGuide(segments, id);
+		if (fork || ids.length !== segments.length) {
+			return { description };
+		}
+	}
+	return { id, description };
+}
+
+type CanvasGuideMode = 'selection' | 'click' | 'pick' | 'pickAtCursor';
+
+export async function readCanvasGuide(boardId: string, clicked: Array<string> = [], mode: CanvasGuideMode = 'selection', point?: Promise<Point | undefined>): Promise<{ guide: GroundGuide; fork: boolean } | undefined> {
+	const atClick = point ?? (mode === 'click' || mode === 'pickAtCursor' ? captureCanvasPoint() : undefined);
 	await assertPcb(boardId);
-	const selected = selectedLines(await eda.pcb_SelectControl.getAllSelectedPrimitives());
-	const selectedIds = new Set(selected.map(line => line.getState_PrimitiveId()));
-	const lines = clicked.every(id => selectedIds.has(id)) ? selected : await eda.pcb_PrimitiveLine.get([...new Set(clicked)]);
-	if (!lines.length) {
+	const pickClicked = mode === 'pick' || mode === 'pickAtCursor';
+	let activeIds: Set<string> | undefined;
+	let selected: Array<IPCB_PrimitiveLine> = [];
+	if (!pickClicked) {
+		const control = eda.pcb_SelectControl;
+		const [primitives, ids] = await Promise.all([
+			control.getAllSelectedPrimitives().catch((error: unknown) => {
+				if (!isPolygonError(error))
+					throw error;
+				return undefined;
+			}),
+			control.getAllSelectedPrimitives_PrimitiveId?.().catch(() => undefined),
+		]);
+		const confirmedIds = Array.isArray(ids) ? new Set(ids) : undefined;
+		activeIds = confirmedIds;
+		if (!primitives && !confirmedIds)
+			throw new Error('请用「拾取地线」单击一段目标铜线。');
+		const active = confirmedIds ? (primitives ?? []).filter(primitive => confirmedIds.has(primitive.getState_PrimitiveId())) : primitives ?? [];
+		selected = selectedLines(active);
+		if (activeIds && active.length < activeIds.size) {
+			const known = new Set(active.map(primitive => primitive.getState_PrimitiveId()));
+			const missing = [...activeIds].filter(id => !known.has(id));
+			const refreshed = primitives ? await eda.pcb_PrimitiveLine.get(missing) : (await eda.pcb_PrimitiveLine.getAll()).filter(line => confirmedIds!.has(line.getState_PrimitiveId()));
+			selected.push(...selectedLines(refreshed));
+		}
+	}
+	const hitIds = new Set(activeIds ? clicked.filter(id => activeIds.has(id)) : clicked);
+	const selectedCopper = assignedCopperLines(selected);
+	if (mode === 'click' && new Set(selectedCopper.map(line => line.getState_Net())).size > 1) {
+		const anchor = await readCursorAnchor(selectedCopper, await atClick, false);
+		if (anchor.id) {
+			return readCanvasGuide(boardId, [anchor.id], 'pick');
+		}
+	}
+	const selectedHits = selectedCopper.filter(line => hitIds.has(line.getState_PrimitiveId()));
+	let lines = selectedCopper;
+	if (hitIds.size && !selectedHits.length) {
+		const request = eda.pcb_PrimitiveLine.get([...hitIds]);
+		const hits = mode === 'pickAtCursor' ? await request.catch(() => []) : await request;
+		if (hits.length !== hitIds.size && mode !== 'pickAtCursor') {
+			throw new Error('选区已变化，请重新选中导线。');
+		}
+		lines = assignedCopperLines(hits);
+	}
+	else if (selectedHits.length && new Set(selectedCopper.map(line => line.getState_Net())).size > 1) {
+		// The selection API may still include lines from before this canvas click.
+		lines = selectedHits;
+	}
+	if (!lines.length && mode !== 'pickAtCursor') {
+		if (selected.length || hitIds.size) {
+			throw new Error('请选择已分配网络的铜线。');
+		}
 		return undefined;
+	}
+	const nets = [...new Set(lines.map(line => line.getState_Net()))].sort();
+	if (mode === 'pickAtCursor') {
+		const anchor = await readCursorAnchor(lines, await atClick, true);
+		if (anchor.id) {
+			return readCanvasGuide(boardId, [anchor.id], 'pick');
+		}
+		if (!lines.length || (nets.length === 1 && !anchor.missed)) {
+			throw new Error(anchor.description);
+		}
+	}
+	if (nets.length > 1) {
+		throw new Error('请用「拾取地线」单击一段目标铜线。');
 	}
 	const net = lines[0].getState_Net();
 	const layer = lines[0].getState_Layer();
-	if (lines.some(line => line.getState_Net() !== net)) {
-		throw new Error('所选铜线包含多个网络，请选同一网络的导线。');
-	}
-	if (!net || !isCopper(layer) || lines.some(line => line.getState_Layer() !== layer)) {
-		throw new Error('请选择同一铜层上已分配网络的导线。');
+	if (lines.some(line => line.getState_Layer() !== layer)) {
+		throw new Error('请选择同一铜层上的导线。');
 	}
 	const ids = lines.map(line => line.getState_PrimitiveId());
-	const copper = await eda.pcb_PrimitiveLine.getAll(net, layer);
+	const copper = (await eda.pcb_PrimitiveLine.getAll(net, layer)).filter(line => line.getState_Net() === net && line.getState_Layer() === layer);
 	await assertPcb(boardId);
 	const chosen = new Set(ids);
 	const live = copper.filter(line => chosen.has(line.getState_PrimitiveId()));
@@ -300,19 +503,22 @@ function displayCopperLayer(id: number, name: string, language = 'zh-Hans'): str
 	return name;
 }
 
-export async function readViaRule(boardId: string, net: string): Promise<ViaRule | undefined> {
+export async function readViaDefaults(boardId: string, net: string): Promise<{ rule?: ViaRule; clearanceDefault?: number }> {
 	try {
 		await assertPcb(boardId);
 		const [config, netRules, netClasses] = await Promise.all([
 			eda.pcb_Drc.getCurrentRuleConfiguration(),
-			eda.pcb_Drc.getNetRules(),
+			eda.pcb_Drc.getNetRules().catch(() => []),
 			eda.pcb_Drc.getAllNetClasses().catch(() => []),
 		]);
 		await assertPcb(boardId);
-		return resolveViaRule(config, netRules ?? [], netClasses ?? [], net);
+		return {
+			rule: resolveViaRule(config, netRules ?? [], netClasses ?? [], net),
+			clearanceDefault: resolveViaClearance(config),
+		};
 	}
 	catch {
-		return undefined;
+		return {};
 	}
 }
 

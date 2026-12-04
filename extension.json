@@ -3,7 +3,7 @@
 	"uuid": "05fa1ba7c3ae43cdafefe079a80ad130",
 	"displayName": "EZ包地线 · 沿线布孔",
 	"description": "沿选中的 PCB 导线预览、布置和重铺同网过孔，支持调整线宽、换层及独立删孔。",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"publisher": "aloha2",
 	"engines": {
 		"eda": "^4.1.93"
