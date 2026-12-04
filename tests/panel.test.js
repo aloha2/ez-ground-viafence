@@ -105,11 +105,11 @@ function previewResult(request, token) {
 }
 
 test('empty selection exposes picking and displays project sizing in mil', async () => {
-	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.2.1', publisher: 'aloha2' };
+	const about = { name: 'EZ包地线 · 沿线布孔', version: '0.2.2', publisher: 'aloha2' };
 	const page = fixture({ rule, about });
 	await settle();
 	assert.equal(page.element('#about').hidden, false);
-	assert.equal(page.element('#about').textContent, 'v0.2.1 · aloha2');
+	assert.equal(page.element('#about').textContent, 'v0.2.2 · aloha2');
 	assert.equal(page.element('#about').title, about.name);
 	assert.equal(page.element('#pick').disabled, false);
 	assert.equal(page.element('#selection').textContent, '未选地线');
